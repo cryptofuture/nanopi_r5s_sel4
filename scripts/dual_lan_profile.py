@@ -272,6 +272,7 @@ def optimization_options():
         "R5S_BRIDGE_LOCAL_HASH": ("0", "1"),
         "R5S_A55_OPT": ("0", "1"),
         "R5S_SDK_CONFIG": ("debug", "release", "benchmark"),
+        "R5S_KERNEL_SIGNAL_FASTPATH": ("0", "1"),
     }.items():
         value = os.environ.get(name)
         if value is not None:

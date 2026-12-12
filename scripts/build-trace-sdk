@@ -11,6 +11,8 @@ p = argparse.ArgumentParser()
 p.add_argument('work', type=Path)
 p.add_argument('--r5s-smp', action='store_true')
 p.add_argument('--config', choices=('debug', 'release', 'benchmark'), default='debug')
+p.add_argument('--signal-fastpath', action='store_true',
+               help='Enable seL4 KernelSignalFastpath (notification path). No new caps or MMIO.')
 args = p.parse_args()
 host_tool = os.environ.get('R5S_TRACE_SDK_HOST_TOOL')
 if host_tool:
@@ -31,6 +33,7 @@ sdk.SUPPORTED_BOARDS += (sdk.BoardInfo(
                     **({'KernelNumDomains': 1,
                         'CMAKE_C_FLAGS': f'-ffile-prefix-map={args.work}=.',
                         'CMAKE_ASM_FLAGS': f'-ffile-prefix-map={args.work}=.'} if args.r5s_smp else {}),
+                    **({'KernelSignalFastpath': True} if args.signal_fastpath else {}),
                     'KernelArmExportVCNTUser': True,
                     'KernelCustomDTSOverlay': root / 'microkit/memory-overlay.dts'}),)
 sys.argv = [sys.argv[0], '--sel4', str(args.work / 'sel4'),

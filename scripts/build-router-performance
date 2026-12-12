@@ -65,6 +65,23 @@ profiles["h4-debug"] = h4 | dict(
 profiles["h4-production"] = h4 | dict(
     R5S_SDK_CONFIG="release", R5S_LAN_B51_UDP="0", R5S_LED_FAULTS="0",
 )
+# Perf A/B (docs/perf-ab.md): schedule ladder and kernel-config switches on
+# top of the h4 champion. Board rates are the only throughput evidence.
+profiles["h4-workers"] = profiles["h4-production"] | dict(
+    R5S_ROUTER_SCHEDULE="wan-throughput-isolated-workers",
+)
+profiles["h4-workers2"] = profiles["h4-production"] | dict(
+    R5S_ROUTER_SCHEDULE="wan-throughput-isolated-workers2",
+)
+profiles["h4-workers-max"] = profiles["h4-production"] | dict(
+    R5S_ROUTER_SCHEDULE="wan-throughput-isolated-workers-max",
+)
+profiles["h4-signal-fastpath"] = profiles["h4-production"] | dict(
+    R5S_KERNEL_SIGNAL_FASTPATH="1",
+)
+profiles["h4-benchmark"] = profiles["h4-debug"] | dict(
+    R5S_SDK_CONFIG="benchmark", R5S_LAN_B51_UDP="1",
+)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("profile", choices=profiles)
 parser.add_argument("destination", type=Path)
@@ -73,3 +90,6 @@ environment = {"R5S_DUAL_LAN_STAGE": "dual-lan-router", "R5S_ROUTER_SCHEDULE": "
                "R5S_LAN_B51_UDP": "1", **profiles[args.profile], **os.environ}
 subprocess.run([sys.executable, root / "scripts/build-lan1-bringup",
                 args.destination.resolve(), "--lan-repair=both"], env=environment, check=True)
+# Flash-ready handoff: tools.tar.gz + SHA256SUMS next to the image.
+subprocess.run([sys.executable, root / "scripts/stage-handoff", args.destination.resolve()],
+               check=True)

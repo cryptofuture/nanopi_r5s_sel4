@@ -28,3 +28,13 @@ Image and payload SHA-256 detect accidental corruption. A malicious replacement
 firmware or manifest is not authenticated by this project. No secure-boot/OTP
 settings are changed. The existing FIT's signature metadata is not interpreted
 as proof of the board's secure-boot policy.
+
+## Kernel performance A/B (accepted)
+
+seL4 **build-config** A/B for throughput is accepted when it adds no new
+capabilities, no extra MMIO into protection domains, and does not change the
+DMA Normal-NC / ownership contract (`patches/router/sel4-rtl8125-normal-nc.patch`).
+Examples: `KernelBenchmarks=track_utilisation` / `R5S_SDK_CONFIG=benchmark`,
+`KernelSignalFastpath` via `scripts/build-trace-sdk --signal-fastpath`. See
+[perf-ab.md](perf-ab.md). A GIC ITS / MSI-X port would be acceptable only with
+IRQ capabilities confined to the existing NIC PD; it is not implemented.
