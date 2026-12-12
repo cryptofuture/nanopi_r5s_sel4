@@ -206,12 +206,17 @@ fn parallel_shards_steer_both_directions_and_isolate_expiration() {
     steering.release_idle(3,&owner.active_endpoints(600_001));
     assert_eq!(steering.outbound(&syn,|n| if n==1 {0}else{8}),Some(1));
 
-    for port in 1..=128 {
+    for port in 1..=255 {
         let mut query=udp(CLIENT1,peer,port,53,b"x",false);
         owner.forward(Port::Lan1,&mut query,610_000,1500).unwrap();
     }
-    let mut overflow=udp(CLIENT1,peer,129,53,b"x",false);
+    assert_eq!(owner.slot_usage(610_000), (255, 255, 0));
+    assert!(owner.retains_endpoint(CLIENT1, 255, 17, 610_000));
+    let mut overflow=udp(CLIENT1,peer,256,53,b"x",false);
     assert_eq!(owner.forward(Port::Lan1,&mut overflow,610_001,1500),Err(Drop::NatSlots));
+    owner.release_client(Port::Lan1, CLIENT1, 610_002);
+    assert!(owner.retains_endpoint(CLIENT1, 255, 17, 640_001));
+    assert!(!owner.retains_endpoint(CLIENT1, 255, 17, 640_002));
 }
 
 #[test]

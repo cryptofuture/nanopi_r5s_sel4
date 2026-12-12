@@ -214,7 +214,7 @@ if options.get("R5S_A55_OPT") == "1":
     os.environ['CARGO_TARGET_AARCH64_SEL4_RUSTFLAGS'] += ' -C target-cpu=cortex-a55'
     os.environ['CARGO_PROFILE_RELEASE_OPT_LEVEL'] = '3'
     os.environ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'] = '1'
-shutil.copyfile(root / 'out/native-net/aarch64-sel4.json', dest / 'aarch64-sel4.json')
+shutil.copyfile(root / 'vendor/rust-sel4/support/targets/aarch64-sel4.json', dest / 'aarch64-sel4.json')
 build = runpy.run_path(str(root / 'scripts/build-rawio-dma-restart'))['build_pd']
 build.__globals__['BASE'] = dest
 build = partial(build, target=dest / 'work/pd-target')
@@ -235,6 +235,9 @@ diagnostic = os.environ.get('R5S_LAN1_TX_DIAGNOSTIC') == '1'
 if diagnostic and repair != 1:
     sys.exit('The TX diagnostic requires the supervised LAN1-only profile')
 wan_udp = bool(stage) or os.environ.get('R5S_B51_WAN_UDP') == '1'
+build_wan_baseline = smp and wan_udp
+if build_wan_baseline:
+    os.environ.setdefault('CARGO_NET_OFFLINE', 'false')
 if wan_udp and not stage and (not diagnostic or repair != 1 or os.environ.get('R5S_LAN1_TX_NO_CLOSE') != '1'
                 or os.environ.get('R5S_B51_EXPERIMENT', 'observe') != 'observe'):
     sys.exit('WAN status requires the LAN1 v3 observe diagnostic')
@@ -283,10 +286,18 @@ pinned = {
     'probe.elf': '8740ccf3d3a5f17655c04b278adbdc1c44cdf512c7f97ac062f364b008766005',
     'health.elf': 'f9cce9938b3a93c3f4aa01c7015aaa51d8d0e5313015e685eee2a43b2c036c8b',
 }
-for name, digest in pinned.items():
-    if sha256(wan / name) != digest:
-        sys.exit(f'Unexpected WAN baseline {name}')
-system = ET.parse(wan / 'system.system').getroot()
+if build_wan_baseline:
+    baseline = root / 'microkit/router-wan.system'
+    if sha256(baseline) != pinned['system.system']:
+        sys.exit('Unexpected WAN baseline system.system')
+    health = build('pds/diagnostics', 'health', sdk).with_name('health.elf')
+    shutil.copyfile(health, dest / 'health.elf')
+else:
+    for name, digest in pinned.items():
+        if sha256(wan / name) != digest:
+            sys.exit(f'Unexpected WAN baseline {name}')
+    baseline = wan / 'system.system'
+system = ET.parse(baseline).getroot()
 if options.get('R5S_GMAC_RING') == '256':
     if not zero_copy or options.get('R5S_ZC_POOL_BUFFERS') != '1024':
         sys.exit('256-slot GMAC DMA requires the 1024-buffer production profile')
@@ -300,9 +311,10 @@ if options.get('R5S_GMAC_RING') == '256':
         for mapping in system.iter('map'):
             if mapping.get('mr') == 'dma_pool':
                 mapping.set('cached', 'false')
-for image in system.iter('program_image'):
-    name = image.get('path')
-    shutil.copyfile(wan / name, dest / name)
+if not build_wan_baseline:
+    for image in system.iter('program_image'):
+        name = image.get('path')
+        shutil.copyfile(wan / name, dest / name)
 if wan_udp:
     extra = {'queue.rs': root / 'pds/gmac_dma_corrected/src/queue.rs',
              'shared.rs': root / 'pds/gmac_probe/src/shared.rs'}
