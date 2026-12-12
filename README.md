@@ -92,7 +92,7 @@ worker.
   board-proven setting (`R5S_ZC_CACHE=writeback`). NC payload is **known-broken**
   on this board (34 Mbps upload) and must not be selected.
 - **Offloads** - GMAC TSO + IPv4/TCP/UDP checksum insertion, RTL8125 checksum
-  insertion, GRO aggregation (250 µs hold), per-flow TX lanes, batched descriptor
+  insertion, GRO aggregation (100 µs hold), per-flow TX lanes, batched descriptor
   cleaning with one publication barrier per TX batch, adaptive service quanta,
   work-conserving RX/TX loops.
 
@@ -105,8 +105,9 @@ PD budgets (µs per 1 ms) come from the `wan-throughput-isolated` schedule in
 
 ### Prerequisites
 
-Tested builder: Debian 13, x86-64, Python 3.13, Arm GNU 12.2.Rel1, Rust
-nightly-2026-08-21. Exact revisions/hashes are in [`sources.lock`](sources.lock);
+The router builds with seL4 17.0.0 and Microkit 2.4.0. Tested builder: Debian 13,
+x86-64, Python 3.13, Arm GNU 12.2.Rel1, Rust nightly-2026-08-21.
+Exact revisions/hashes are in [`sources.lock`](sources.lock);
 Python deps in [`requirements.lock`](requirements.lock). All toolchains live in
 `tools/` (no system changes). On a fresh host:
 

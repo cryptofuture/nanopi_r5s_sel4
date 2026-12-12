@@ -6,6 +6,8 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use r5s_router_core::{Drop, Port, bridge::{Bridge, MAC}, ethernet::EthernetRouter, steering::{self,Steering}, u16at};
 use sel4_microkit::Channel;
 
+const WORKER_SLOTS: u32 = r5s_router_core::nat::WORKER_SLOTS as u32;
+
 #[cfg(feature = "zc")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Egress {
@@ -96,7 +98,7 @@ impl Dispatch {
             #[cfg(not(feature = "zc"))]
             let (depth, capacity) = (queue::depth(base(n)).unwrap_or(queue::COUNT), queue::COUNT);
             let active=forward_shared::counter(n,2).load(Relaxed)&1023;
-            if depth>=capacity || active>=128 {u32::MAX} else {depth*128+active}
+            if depth>=capacity || active>=WORKER_SLOTS {u32::MAX} else {depth*WORKER_SLOTS+active}
         }) }
     }
     pub fn dispatch(&mut self, port: Port, frame: &[u8], ports: u8, verified:u32) {
@@ -506,7 +508,7 @@ impl Dispatch {
                     }
                 }
             }
-            stat(50).store((512<<20)|slots,Release);
+            stat(50).store(((WORKER_SLOTS * WORKERS as u32) << 20) | slots,Release);
             if maintenance {
                 #[cfg(feature = "zc")]
                 let interval = if zc::lan_fast_path() { 100 } else { 1000 };

@@ -57,7 +57,7 @@ h4 = profiles["wan-throughput"] | dict(
     R5S_ROUTER_SCHEDULE="wan-throughput-isolated", R5S_GMAC_TX_EXTRA_BATCH="8",
     R5S_ZC_DMA_BARRIERS="outer", R5S_DATAPATH_BATCH="16", R5S_B51_DMA_BARRIERS="full",
     R5S_GMAC_DMA_CACHE="nc", R5S_B51_RING="256", R5S_IDLE_YIELD="1",
-    R5S_WORKER_LAN_PREP="1", R5S_B51_RX_BATCH="64",
+    R5S_WORKER_LAN_PREP="1", R5S_B51_RX_BATCH="64", R5S_GRO_HOLD_US="100",
 )
 profiles["h4-debug"] = h4 | dict(
     R5S_SDK_CONFIG="debug", R5S_FIRMWARE_LOG="1", R5S_TSO_TEST="1",

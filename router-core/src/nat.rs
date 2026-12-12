@@ -1,5 +1,7 @@
 use crate::*;
 const CAPACITY: usize = if cfg!(feature = "shared-nat") { 512 } else { 128 };
+// Aggregate active and retired counts each have ten bits across all workers.
+pub const WORKER_SLOTS: usize = if cfg!(feature = "shared-nat") { 1023 / steering::WORKERS } else { CAPACITY / steering::WORKERS };
 const SHARED_TCP_IDLE_MS: u64 = 600_000;
 const SHARED_UDP_IDLE_MS: u64 = 30_000;
 const SHARED_ICMP_IDLE_MS: u64 = 10_000;
@@ -111,7 +113,7 @@ impl Router {
   router.shard=worker+1;
   router
  }
- fn limit(&self)->usize {if self.shard==0 {CAPACITY} else {CAPACITY/4}}
+ fn limit(&self)->usize {if self.shard==0 {CAPACITY} else {WORKER_SLOTS}}
  fn find(&self, table: usize, key: usize, matches: impl Fn(&Flow) -> bool) -> Option<usize> {
     if !HASH_NAT {
         return self.flows[..self.limit()].iter().position(matches);
@@ -225,8 +227,12 @@ impl Router {
   active
  }
  pub fn retains_endpoint(&self, address: Ip, local: u16, protocol: u8, now: u64) -> bool {
-    self.flows[..self.limit()].iter().any(|flow| flow.private == address && flow.local == local
-        && flow.proto == protocol && (self.live(flow, now) || (!flow.used && flow.closed > now)))
+    [Port::Lan1, Port::Lan2].into_iter().any(|realm| {
+        self.find(ENDPOINT, endpoint(realm, protocol, address, local), |flow| {
+            flow.realm == realm && flow.private == address && flow.local == local
+                && flow.proto == protocol && (self.live(flow, now) || (!flow.used && flow.closed > now))
+        }).is_some()
+    })
  }
  pub fn maintain(&mut self, now:u64) {
   self.as_of=now;

@@ -19,7 +19,7 @@ def build_pd(directory,name,sdk,raw=False,extra=None,features=(),target=None):
  selected=(*features,'rawio') if raw else features
  if selected:args+=['--features',','.join(selected)]
  if target is not None:args+=['--target-dir',target]
- trace.run(args,BASE/f'logs/{project.name}.log',env=dict(os.environ,SEL4_INCLUDE_DIRS=str(sdk/f"board/nanopi_r5s_trace/{os.environ.get('R5S_SDK_CONFIG', 'debug')}/include"),R5S_PROJECT_ROOT=str(ROOT),CARGO_NET_OFFLINE='true'))
+ trace.run(args,BASE/f'logs/{project.name}.log',env=dict(os.environ,SEL4_INCLUDE_DIRS=str(sdk/f"board/nanopi_r5s_trace/{os.environ.get('R5S_SDK_CONFIG', 'debug')}/include"),R5S_PROJECT_ROOT=str(ROOT),CARGO_NET_OFFLINE=os.environ.get('CARGO_NET_OFFLINE', 'true')))
  return (target or project/'target')/'aarch64-sel4/release/r5s-heartbeat.elf'
 
 def main():
