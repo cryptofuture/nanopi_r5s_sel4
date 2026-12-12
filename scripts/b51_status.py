@@ -350,6 +350,13 @@ def describe(words):
         # Schema 15: payload cache-maintenance calls (NC payload policy never
         # issues them) and the requested GMAC PBL beside the effective value.
         report.setdefault("zc", {})["cache_maintenance"] = words[364]
+        report["zc"]["cache_cycles"] = words[366]
+        packed = words[367]
+        report["zc"]["cache_ops"] = {
+            "after_rx": packed & 0x3ff,
+            "before_rx": (packed >> 10) & 0x3ff,
+            "before_tx": (packed >> 20) & 0x3ff,
+        }
         if report.get("wan") is not None:
             report["wan"].setdefault("dma_capabilities", {})["pbl_requested"] = words[365]
         return report

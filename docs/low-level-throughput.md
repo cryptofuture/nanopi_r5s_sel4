@@ -74,15 +74,17 @@ only on CPU-owned write-back pool buffers.
 
 ### 2. Remove redundant userspace `dsb sy` around seL4 cache syscalls
 
-`pds/gmac_dma_corrected/src/cache.rs` issues `dsb sy` **before and after** every
-seL4 range op. The kernel’s `cleanCacheRange_RAM` / `invalidateCacheRange_RAM`
-already end with `dsb()`. When the syscall returns, completion is ordered.
+`pds/gmac_dma_corrected/src/cache.rs` already dropped the trailing `dsb sy`.
+`zc.rs` `maintain_range` now has an opt-in surgical trim:
 
-- Keep a **leading** barrier (orders prior stores into the clean).
-- Drop the **trailing** `dsb sy` on the seL4 path (keep `compiler_fence`).
+- Leading **`dmb ishst`** orders prior payload stores into the DC ops.
+- **`R5S_ZC_DSB_TRIM=1`** (`h4-el0-dsb` / `h4-dsb`) skips the trailing
+  `dma_publish` after EL0 `dsb sy` or seL4 kernel `dsb`. Queue/descriptor
+  publication still issues `dma_publish`.
 - EL0 path keeps its single `dsb sy` after the DC loop.
 
 **Risk:** low; **gain:** one full-system barrier per cache op (upload ≈ 3×/pkt).
+**Status:** implemented + host-tested; board A/B pending.
 
 ### 3. Same-page multi-buffer AfterRx (do **not** reopen broad range batching)
 

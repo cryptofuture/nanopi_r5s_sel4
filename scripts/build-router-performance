@@ -80,12 +80,30 @@ profiles["h4-signal-fastpath"] = profiles["h4-production"] | dict(
     R5S_KERNEL_SIGNAL_FASTPATH="1",
 )
 profiles["h4-benchmark"] = profiles["h4-debug"] | dict(
-    R5S_SDK_CONFIG="benchmark", R5S_LAN_B51_UDP="1",
+    R5S_SDK_CONFIG="benchmark", R5S_LAN_B51_UDP="1", R5S_CACHE_TIMING="1",
 )
 # EL0 DC CVAC/CIVAC for owned WB payloads (docs/low-level-throughput.md).
 # AfterRx invalidate stays seL4. Compare against h4-production on the board.
 profiles["h4-el0"] = profiles["h4-production"] | dict(
     R5S_ZC_USER_CACHE="1",
+)
+# Core-level cache-maintenance A/B (docs/r5s-hardware-acceleration.md).
+# DSB trim drops the redundant post-maintain dma_publish; AfterRx span is the
+# bounded same-page pair invalidate. Both default off.
+profiles["h4-el0-dsb"] = profiles["h4-el0"] | dict(
+    R5S_ZC_DSB_TRIM="1",
+)
+profiles["h4-el0-afterrx"] = profiles["h4-el0"] | dict(
+    R5S_ZC_AFTER_RX_SPAN="1",
+)
+profiles["h4-dsb"] = profiles["h4-production"] | dict(
+    R5S_ZC_DSB_TRIM="1",
+)
+profiles["h4-afterrx"] = profiles["h4-production"] | dict(
+    R5S_ZC_AFTER_RX_SPAN="1",
+)
+profiles["h4-el0-benchmark"] = profiles["h4-benchmark"] | dict(
+    R5S_ZC_USER_CACHE="1", R5S_CACHE_TIMING="1",
 )
 # GICv3 ITS + RTL8125 MSI-X (docs/gic-its-msix.md). Falls back to poll if LPIs
 # do not fire; compare against h4-production on the board.
