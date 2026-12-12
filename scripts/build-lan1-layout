@@ -223,7 +223,8 @@ if smp:
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     os.environ['CARGO_TARGET_AARCH64_SEL4_RUSTFLAGS'] += f' --remap-path-prefix={sysroot}=/rust-toolchain'
 if options.get("R5S_A55_OPT") == "1":
-    os.environ['CARGO_TARGET_AARCH64_SEL4_RUSTFLAGS'] += ' -C target-cpu=cortex-a55'
+    # cortex-a55 implies ARMv8.2-A LSE; +lse makes the atomic codegen explicit.
+    os.environ['CARGO_TARGET_AARCH64_SEL4_RUSTFLAGS'] += ' -C target-cpu=cortex-a55 -C target-feature=+lse'
     os.environ['CARGO_PROFILE_RELEASE_OPT_LEVEL'] = '3'
     os.environ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'] = '1'
 shutil.copyfile(root / 'vendor/rust-sel4/support/targets/aarch64-sel4.json', dest / 'aarch64-sel4.json')

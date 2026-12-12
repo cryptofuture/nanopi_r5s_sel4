@@ -2,7 +2,10 @@
 /tools/
 /out/
 **/__pycache__/
-/pds/heartbeat/target/
+**/target/
+*.o
+*.rlib
+*.rmeta
 core.*
 .mimocode/*
 /front/node_modules/

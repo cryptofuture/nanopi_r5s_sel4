@@ -1679,6 +1679,24 @@ pub fn buffer_physical(pool_physical: u64, id: u32) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 pub const C_CACHE_MAINTENANCE: usize = 27;
+/// Per-operation cache-maintenance counts (exported in schema 15 word 367).
+pub const C_CACHE_AFTER_RX: usize = 61;
+pub const C_CACHE_BEFORE_RX: usize = 62;
+pub const C_CACHE_BEFORE_TX: usize = 63;
+/// Saturating `cntvct_el0` ticks spent inside `maintain_range` (schema 15 word 366).
+pub const C_CACHE_CYCLES: usize = 64;
+/// Same-page AfterRx merge outcomes (E3).
+pub const C_AFTER_RX_MERGE: usize = 65;
+pub const C_AFTER_RX_FALLBACK: usize = 66;
+
+/// Drop the redundant post-maintain `dma_publish` when the cache path already
+/// ordered completion (EL0 `dsb sy`, or seL4 flush ending in kernel `dsb`).
+/// Leading store ordering is still required before DC/syscall.
+const DSB_TRIM: bool = matches!(option_env!("R5S_ZC_DSB_TRIM"), Some(v) if matches!(v.as_bytes(), b"1"));
+/// Bounded same-page AfterRx invalidate for consecutive owned page-mate IDs.
+const AFTER_RX_SPAN: bool = matches!(option_env!("R5S_ZC_AFTER_RX_SPAN"), Some(v) if matches!(v.as_bytes(), b"1"));
+/// Sampled cache-op timing (`cntvct`). Off on production images.
+const CACHE_TIMING: bool = matches!(option_env!("R5S_CACHE_TIMING"), Some(v) if matches!(v.as_bytes(), b"1"));
 
 #[derive(Clone, Copy)]
 pub enum PayloadCache {
@@ -1701,6 +1719,15 @@ fn payload_cache_range(id: u32, operation: PayloadCache) -> Result<(usize, usize
               any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
 fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(), ()> {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // Order prior payload stores before any clean/clean-invalidate. A leading
+    // `dmb ishst` is sufficient for store completion into the DC ops; the
+    // trailing completion barrier is issued after the maintenance loop.
+    if !matches!(operation, PayloadCache::AfterRx(_)) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("dmb ishst", options(nostack, preserves_flags)); }
+    }
+    let timed = CACHE_TIMING;
+    let t0 = if timed { now_ticks() } else { 0 };
     // Invalidate-only is privileged. Cleaning after RX could overwrite device data.
     if option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_)) {
         unsafe {
@@ -1724,10 +1751,38 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
         });
         if error != 0 { return Err(()); }
     }
-    barrier::dma_publish();
+    if timed {
+        let elapsed = now_ticks().wrapping_sub(t0);
+        add(counter(META_VA, C_CACHE_CYCLES), elapsed as u32);
+    }
+    // The cache path already completed with `dsb sy` (EL0) or kernel `dsb`
+    // (seL4 range flush). A further `dma_publish` is a full-system stall per
+    // op; trim it when requested. Descriptor/queue publication still issues
+    // `dma_publish` independently.
+    if DSB_TRIM {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    } else {
+        barrier::dma_publish();
+    }
     count(META_VA, C_CACHE_MAINTENANCE);
+    count(META_VA, match operation {
+        PayloadCache::AfterRx(_) => C_CACHE_AFTER_RX,
+        PayloadCache::BeforeRx => C_CACHE_BEFORE_RX,
+        PayloadCache::BeforeTx(_) => C_CACHE_BEFORE_TX,
+    });
     Ok(())
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn now_ticks() -> u64 {
+    let ticks: u64;
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack, preserves_flags));
+    }
+    ticks
+}
+#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+fn now_ticks() -> u64 { 0 }
 
 pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
     #[cfg(all(target_arch = "aarch64", target_os = "none",
@@ -1788,6 +1843,95 @@ pub fn maintain_payload_tx_span(refs: &[Ref], sizes: &[usize]) -> Result<(), ()>
     Ok(())
 }
 
+/// Bounded AfterRx span: at most one page-mate pair (`id` / `id^1`) from a
+/// single RX visit. Never bridges a page and never widens past the two
+/// length-based AfterRx ranges. Falls back to per-buffer maintenance.
+/// `first_id`/`second_id` are pool buffer ids from CPU-owned External refs
+/// of one visit; ownership is not re-checked here.
+pub fn maintain_payload_after_rx_pair(
+    first_id: u32,
+    first_len: usize,
+    second: Option<(u32, usize)>,
+) -> Result<usize, ()> {
+    #[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+    if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) && AFTER_RX_SPAN {
+        let (start, end) = payload_cache_range(first_id, PayloadCache::AfterRx(first_len))?;
+        let mut covered = 1usize;
+        let mut lo = start;
+        let mut hi = end;
+        let mut merged = false;
+        if let Some((second_id, second_len)) = second {
+            if second_id == (first_id ^ 1) && (1..=BUFFER).contains(&second_len) {
+                let (s2, e2) = payload_cache_range(second_id, PayloadCache::AfterRx(second_len))?;
+                if lo / 4096 == s2 / 4096 && e2 / 4096 == lo / 4096 {
+                    lo = lo.min(s2);
+                    hi = hi.max(e2);
+                    merged = true;
+                    covered = 2;
+                }
+            }
+        }
+        count(META_VA, if merged { C_AFTER_RX_MERGE } else { C_AFTER_RX_FALLBACK });
+        return maintain_range(lo, hi, PayloadCache::AfterRx(hi - lo)).map(|_| covered);
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+    {
+        let (start, end) = payload_cache_range(first_id, PayloadCache::AfterRx(first_len))?;
+        maintain_range(start, end, PayloadCache::AfterRx(first_len))?;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none",
+                  any(feature = "rawio", feature = "lan-port", feature = "forward-workers"))))]
+    {
+        let _ = (first_id, first_len, second);
+    }
+    Ok(1)
+}
+
+fn after_rx_ranges(
+    refs: &[&Ref],
+    lengths: &[usize],
+    mut invalidate: impl FnMut(usize, usize, bool) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if refs.len() != lengths.len() {
+        return Err(());
+    }
+    let mut i = 0;
+    while i < refs.len() {
+        let id = refs[i].id();
+        let size = lengths[i];
+        if size == 0 {
+            i += 1;
+            continue;
+        }
+        if !(1..=BUFFER).contains(&size) {
+            return Err(());
+        }
+        let mut start = payload_cache_address(id).ok_or(())?;
+        let mut end = start + size.next_multiple_of(64);
+        let mut merged = false;
+        i += 1;
+        // Only the two owned halves of one page may share an invalidate.
+        if i < refs.len()
+            && refs[i].id() == (id ^ 1)
+            && (1..=BUFFER).contains(&lengths[i])
+        {
+            let next = payload_cache_address(refs[i].id()).ok_or(())?;
+            let next_end = next + lengths[i].next_multiple_of(64);
+            // Same 4 KiB page and no gap that would include a third buffer.
+            if start / 4096 == next / 4096 && next_end / 4096 == start / 4096 {
+                start = start.min(next);
+                end = end.max(next_end);
+                merged = true;
+                i += 1;
+            }
+        }
+        invalidate(start, end, merged)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn tx_ranges_skip_unprepared_buffers_and_never_bridge_pages() {
     let run = |ids: &[u32], sizes: &[usize]| {
@@ -1810,6 +1954,56 @@ fn tx_ranges_skip_unprepared_buffers_and_never_bridge_pages() {
 
 fn payload_cache_address(id: u32) -> Option<usize> {
     (id < BUFFERS as u32).then(|| POOL_VA + id as usize * BUFFER)
+}
+
+#[test]
+fn after_rx_span_merges_page_mates_and_never_bridges_pages() {
+    let run = |ids: &[u32], sizes: &[usize]| {
+        let owned: Vec<_> = ids.iter().map(|&id| Ref::new(id, 1)).collect();
+        let refs: Vec<&Ref> = owned.iter().collect();
+        let mut ranges = Vec::new();
+        after_rx_ranges(&refs, sizes, |start, end, merged| {
+            ranges.push((start - POOL_VA, end - POOL_VA, merged));
+            Ok(())
+        }).unwrap();
+        ranges
+    };
+    // Page-mate pair id0/id1 share one 4 KiB page; the union is contiguous.
+    assert_eq!(run(&[0, 1], &[65, 65]), [(0, 2048 + 128, true)]);
+    assert_eq!(run(&[1, 0], &[1514, 60]), [(0, 2048 + 1536, true)]);
+    // Different pages: no merge. 65 rounds to 128 bytes of cache lines.
+    assert_eq!(run(&[1, 2], &[65, 65]), [(2048, 2176, false), (4096, 4224, false)]);
+    // Same id twice cannot merge (not page-mate).
+    assert_eq!(run(&[0, 0], &[60, 60]), [(0, 64, false), (0, 64, false)]);
+    // Size 0 is skipped without error.
+    assert_eq!(run(&[0, 1], &[0, 60]), [(2048, 2112, false)]);
+    assert!(after_rx_ranges(&[&Ref::new(0, 1)], &[BUFFER + 1], |_, _, _| panic!()).is_err());
+}
+
+#[test]
+fn after_rx_pair_merges_only_page_mates() {
+    let merged = {
+        let first = Ref::new(0, 1);
+        let second = Ref::new(1, 1);
+        let mut covered = 0usize;
+        after_rx_ranges(&[&first, &second], &[65, 65], |_, _, m| {
+            covered = if m { 2 } else { 1 };
+            Ok(())
+        }).unwrap();
+        covered
+    };
+    assert_eq!(merged, 2);
+    let split = {
+        let first = Ref::new(1, 1);
+        let second = Ref::new(2, 1);
+        let mut ops = 0usize;
+        after_rx_ranges(&[&first, &second], &[65, 65], |_, _, _| {
+            ops += 1;
+            Ok(())
+        }).unwrap();
+        ops
+    };
+    assert_eq!(split, 2);
 }
 
 #[test]

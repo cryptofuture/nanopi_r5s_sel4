@@ -108,12 +108,20 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
         if words_on_wire >= 368 {
             /* Schema 15: payload cache-maintenance calls (the NC payload
              * policy never issues them) and the requested GMAC PBL kept
-             * beside the effective value in word 5. */
+             * beside the effective value in word 5. Words 366/367 carry
+             * cache-op timing and per-op counts when R5S_CACHE_TIMING=1. */
             words[364] = zc::counter(zc::META_VA, zc::C_CACHE_MAINTENANCE)
                 .load(core::sync::atomic::Ordering::Relaxed);
             words[365] = unsafe {
                 &*((0x40002000 as *const core::sync::atomic::AtomicU32).add(200))
             }.load(core::sync::atomic::Ordering::Relaxed);
+            words[366] = zc::counter(zc::META_VA, zc::C_CACHE_CYCLES)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            let pack = |index| zc::counter(zc::META_VA, index)
+                .load(core::sync::atomic::Ordering::Relaxed).min(0x3ff);
+            words[367] = pack(zc::C_CACHE_AFTER_RX)
+                | (pack(zc::C_CACHE_BEFORE_RX) << 10)
+                | (pack(zc::C_CACHE_BEFORE_TX) << 20);
         }
         if zc::WORKER_TX_EVENT_DRIVEN {
             words[313] = 0x57545831;

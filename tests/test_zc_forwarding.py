@@ -16,10 +16,11 @@ class ZcPool(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             binary = Path(td) / "zc"
             subprocess.run(
-                ["rustc", "--edition", "2021", "--test",
+                ["rustc", "--edition", "2024", "--test",
                  str(ROOT / "pds/gmac_dma_corrected/src/zc.rs"), "-o", str(binary)],
                 check=True)
-            result = subprocess.run([binary], check=True, capture_output=True, text=True)
+            result = subprocess.run([binary, "--test-threads=1"], check=True,
+                                    capture_output=True, text=True)
             self.assertIn("0 failed", result.stdout + result.stderr)
 
     def test_gmac_external_buffer_api_stays_sanitized(self):
