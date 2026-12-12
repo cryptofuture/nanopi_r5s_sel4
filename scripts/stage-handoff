@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Drop tools.tar.gz and a flash-ready SHA256SUMS into a build directory.
+
+Usage:
+  scripts/stage-handoff OUT_DIR [OUT_DIR...]
+  scripts/stage-handoff --all          # every out/** directory that has a .img
+
+Copies front/public/downloads/tools.tar.gz and writes SHA256SUMS covering the
+image(s) plus tools.tar.gz so the website flash steps work from that folder:
+
+  sha256sum -c --ignore-missing SHA256SUMS
+  tar -xzf tools.tar.gz
+  python3 scripts/verify-image r5s-rtl8125-lan-repair.img
+"""
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from policy import sha256
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / 'front' / 'public' / 'downloads' / 'tools.tar.gz'
+IMAGE_NAMES = (
+    'r5s-rtl8125-lan-repair.img',
+    'r5s-rtl8125-lan-repair-debug.img',
+)
+
+
+def stage(directory: Path) -> dict:
+    directory = directory.resolve()
+    if not directory.is_dir():
+        raise SystemExit(f'not a directory: {directory}')
+    if not TOOLS.is_file():
+        raise SystemExit(f'missing {TOOLS}')
+    shutil.copyfile(TOOLS, directory / 'tools.tar.gz')
+    entries = [(sha256(directory / 'tools.tar.gz'), 'tools.tar.gz')]
+    images = []
+    for name in IMAGE_NAMES:
+        path = directory / name
+        if path.is_file():
+            images.append(name)
+            entries.append((sha256(path), name))
+    if not images:
+        # top-level router images only (ignore nested u-boot/build trees)
+        found = sorted(p for p in directory.glob('r5s-*.img') if p.is_file())
+        if not found:
+            found = sorted(p for p in directory.glob('*.img') if p.is_file()
+                           and p.parent == directory)
+        if len(found) == 1:
+            images.append(found[0].name)
+            entries.append((sha256(found[0]), found[0].name))
+        elif not found:
+            raise SystemExit(f'no router .img in {directory}')
+        else:
+            raise SystemExit(f'multiple router .img in {directory}: {[p.name for p in found]}')
+    # keep image lines first (debug, prod, other), then tools
+    entries.sort(key=lambda pair: (pair[1] == 'tools.tar.gz', pair[1]))
+    sums = directory / 'SHA256SUMS'
+    sums.write_text(''.join(f'{digest}  {name}\n' for digest, name in entries))
+    return {'dir': str(directory), 'images': images, 'sha256sums': str(sums),
+            'lines': [f'{digest}  {name}' for digest, name in entries]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directories', nargs='*', type=Path)
+    parser.add_argument('--all', action='store_true',
+                        help='Stage every out/** tree that contains a .img')
+    args = parser.parse_args(argv)
+    if args.all:
+        directories = []
+        for path in sorted((ROOT / 'out').iterdir()):
+            if not path.is_dir():
+                continue
+            # one level: out/<build> or out/<group>/<build>
+            candidates = [path] + [c for c in sorted(path.iterdir()) if c.is_dir()]
+            for directory in candidates:
+                if any(directory.glob('*.manifest.json')) or any(directory.glob('r5s-*.img')):
+                    if any(p.is_file() for p in directory.glob('*.img')):
+                        directories.append(directory)
+    else:
+        directories = list(args.directories)
+    if not directories:
+        parser.error('pass build directories or --all')
+    results = [stage(path) for path in directories]
+    for result in results:
+        print(f"{result['dir']}: {', '.join(result['images'])} + tools.tar.gz")
+    print(f'staged {len(results)} director{"y" if len(results) == 1 else "ies"}')
+
+
+if __name__ == '__main__':
+    main()

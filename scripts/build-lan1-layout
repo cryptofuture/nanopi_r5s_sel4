@@ -186,8 +186,10 @@ if smp:
                       '    paddr_t paddr = pptr_to_paddr((void *)frame_pptr);\n'
                       f'    if ({direct}) {{')
 
-    trace.run([sys.executable, root / 'scripts/build-trace-sdk', work, '--r5s-smp', '--config', sdk_config],
-              dest / 'logs/sdk.log')
+    sdk_cmd = [sys.executable, root / 'scripts/build-trace-sdk', work, '--r5s-smp', '--config', sdk_config]
+    if os.environ.get('R5S_KERNEL_SIGNAL_FASTPATH') == '1':
+        sdk_cmd.append('--signal-fastpath')
+    trace.run(sdk_cmd, dest / 'logs/sdk.log')
     sdk = work / 'microkit/release/microkit-sdk-2.4.0'
 kernel = sdk / f'board/nanopi_r5s_trace/{sdk_config}/elf/sel4.elf'
 if not smp and sha256(kernel) != 'f8e01a56ff62d97a5d86b6486aeb4a251fd8561dc07043c4d21f3d549097d3ec':
