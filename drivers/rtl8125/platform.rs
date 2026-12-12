@@ -240,6 +240,20 @@ impl<I: ConfigIo> R5sPcie<I> {
         let mut endpoint = pcie::DirectEndpoint {
             io: &mut self.io, dbi, config_aperture: aperture, buses,
         };
+        if option_env!("R5S_B51_MSIX") == Some("1") {
+            if let Some(cap) = crate::msix::find_msix(&mut endpoint) {
+                if let Ok(control) = endpoint.read_dword(cap) {
+                    let table = crate::msix::MsixTableBar::decode(endpoint.read_dword(cap.wrapping_add(4)).unwrap_or(0));
+                    let _ = crate::msix::bringup_msix(
+                        &mut endpoint,
+                        cap,
+                        table.offset as u16,
+                        if matches!(lan, Lan::One) { 0 } else { 1 },
+                    );
+                    let _ = control;
+                }
+            }
+        }
         let disable = endpoint.disable_decode().map_err(BringupError::Probe);
         let disable_root = self.io.write32(dbi + 4, 0).map_err(BringupError::Io);
         disable.and(disable_root)?;

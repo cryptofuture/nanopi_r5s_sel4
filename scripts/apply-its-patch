@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Install GICv3 ITS + LPI support into a work/sel4 tree (RK3568 R5S).
+
+Applies after the Normal-NC patch. Adds:
+  - src/arch/arm/machine/gic_v3_its.{c,h}
+  - ITS kernel device mapping
+  - MAX_IRQ covering LPI 8192..8223
+  - gicv3_init hook + LPI-aware mask
+"""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+work = Path(sys.argv[1]).resolve()
+sel4 = work / 'sel4'
+if not (sel4 / 'src/arch/arm/machine/gic_v3.c').is_file():
+    sys.exit(f'missing seL4 tree at {sel4}')
+
+router = root / 'patches/router'
+shutil.copyfile(router / 'gic_v3_its.c', sel4 / 'src/arch/arm/machine/gic_v3_its.c')
+shutil.copyfile(router / 'gic_v3_its.h', sel4 / 'include/arch/arm/arch/machine/gic_v3_its.h')
+
+# 1) Overlay: map ITS as a kernel device so KDEV includes 0xfd440000.
+overlay = sel4 / 'src/plat/rk3568/overlay-rock3b.dts'
+text = overlay.read_text()
+if 'msi-controller@fd440000' not in text:
+    block_old = '''		seL4,kernel-devices =
+		    "serial2",
+		    &{/interrupt-controller@fd400000},
+		    &{/timer};'''
+    block_new = '''		seL4,kernel-devices =
+		    "serial2",
+		    &{/interrupt-controller@fd400000},
+		    &{/interrupt-controller@fd400000/msi-controller@fd440000},
+		    &{/timer};'''
+    if block_old not in text:
+        sys.exit('overlay rock3b.dts kernel-devices block not found')
+    overlay.write_text(text.replace(block_old, block_new, 1))
+
+# 2) Platform: add ITS source + LPI-capable MAX_IRQ.
+hw = sel4 / 'tools/hardware.yml'
+text = hw.read_text()
+if 'arm,gic-v3-its' not in text:
+    needle = '''  - compatible:
+      - arm,gic-v3
+    regions:
+      # GICDistributor
+      - index: 0
+        kernel: GICD_PPTR
+        kernel_size: 0x10000
+      # GICRedistributor
+      - index: 1
+        kernel: GICR_PPTR
+        # Assume 8 cores max
+        kernel_size: 0x100000
+    interrupts:
+      INTERRUPT_VGIC_MAINTENANCE: 0
+'''
+    insert = needle + '''  # GICv3 ITS (MSI doorbell + ITT), used for RTL8125 MSI-X
+  - compatible:
+      - arm,gic-v3-its
+    regions:
+      - index: 0
+        kernel: GITS_PPTR
+        kernel_size: 0x20000
+'''
+    if needle not in text:
+        sys.exit('hardware.yml gic-v3 block not found')
+    hw.write_text(text.replace(needle, insert, 1))
+
+cfg = sel4 / 'src/plat/rk3568/config.cmake'
+text = cfg.read_text()
+text = text.replace('MAX_IRQ 283', 'MAX_IRQ 8223')
+if 'gic_v3_its.c' not in text:
+    text = text.replace(
+        'CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/l2c_nop.c',
+        'CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/gic_v3_its.c src/arch/arm/machine/l2c_nop.c')
+if 'gic_v3_its.c' not in text or 'MAX_IRQ 8223' not in text:
+    sys.exit('failed to register gic_v3_its.c / MAX_IRQ in config.cmake')
+cfg.write_text(text)
+
+# 3) gic_v3.c: include + init + LPI mask/no-op enable for high INTIDs.
+src = sel4 / 'src/arch/arm/machine/gic_v3.c'
+text = src.read_text()
+if 'gic_v3_its.h' not in text:
+    text = text.replace('#include <arch/machine/gic_v3.h>',
+                        '#include <arch/machine/gic_v3.h>\n#include <arch/machine/gic_v3_its.h>')
+if 'r5s_its_init' not in text:
+    text = text.replace('BOOT_CODE void initIRQController(void)\n{\n    dist_init();\n}',
+                        'BOOT_CODE void initIRQController(void)\n{\n    dist_init();\n'
+                        '#ifdef CONFIG_PLAT_RK3568\n    r5s_its_init();\n#endif\n}')
+src.write_text(text)
+
+# 4) gic_v3.h: LPI-aware maskInterrupt (GICD enable bits do not cover LPIs).
+hdr = sel4 / 'include/arch/arm/arch/machine/gic_v3.h'
+text = hdr.read_text()
+needle = '''static inline void maskInterrupt(bool_t disable, irq_t irq)
+{
+#if defined ENABLE_SMP_SUPPORT
+    assert(!(IRQ_IS_PPI(irq)) || (IRQT_TO_CORE(irq) == getCurrentCPUIndex()));
+#endif
+'''
+insert = '''static inline void maskInterrupt(bool_t disable, irq_t irq)
+{
+    word_t hw_irq = IRQT_TO_IRQ(irq);
+    /* LPIs are masked by ITS/ITT validity, not GICD_ISENABLER. */
+    if (hw_irq >= 8192u) {
+        return;
+    }
+#if defined ENABLE_SMP_SUPPORT
+    assert(!(IRQ_IS_PPI(irq)) || (IRQT_TO_CORE(irq) == getCurrentCPUIndex()));
+#endif
+'''
+if 'hw_irq >= 8192u' not in text:
+    if needle not in text:
+        sys.exit('maskInterrupt pattern not found')
+    text = text.replace(needle, insert, 1)
+    hdr.write_text(text)
+
+print(f'ITS support installed in {sel4}')

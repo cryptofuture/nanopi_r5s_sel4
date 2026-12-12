@@ -22,7 +22,7 @@ pub fn maintain(op:u32,address:usize,length:usize)->Result<(),u32> {
   if error!=0 {return Err(error as u32);}
   start+=part;left-=part;crate::hw_progress();
  }
- unsafe {core::arch::asm!("dsb sy",options(nostack));}
+ // seL4 range flush ends with dsb(); skip a trailing dsb sy on this path.
  compiler_fence(Ordering::SeqCst);Ok(())
 }
 struct Scratch;
