@@ -202,7 +202,13 @@ int dma_end_tx_batch(void) {
  tx.clean_start=tx.producer;
  /* One publication barrier orders every payload and descriptor write of the
   * batch before the doorbell may expose the descriptors to the device. */
+#if defined(__aarch64__)
  __asm__ volatile("dsb sy" ::: "memory");
+#elif __STDC_HOSTED__
+ __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+#error Unsupported DMA target
+#endif
  ring_doorbell(0x1120+tx_dma_offset(),desc(0,tx.producer));
  tx.unposted=0;
  return 0;
@@ -565,6 +571,10 @@ int dma_reclaim_next(uint64_t *external,uint32_t *tso_id) {
   * descriptor lines (never past tx.pending, so freshly prepared slots whose
   * clean is still pending are not dropped). The window shrinks as the
   * consumer advances and is dropped on a stall or ring wrap. */
+#ifndef R5S_GMAC_DMA_NC
+ /* A later slot may have completed since the previous batch snapshot. */
+ if (tx.desc_arm && (d->word[3]&OWN)) tx.desc_arm=0;
+#endif
  if (!tx.desc_arm) {
   unsigned span=MAINT_BATCH;
   unsigned published=tx.pending-tx.unposted;
@@ -578,7 +588,10 @@ int dma_reclaim_next(uint64_t *external,uint32_t *tso_id) {
   tx.desc_arm=0;
   return hw_us()-tx.sent_at[tx.consumer]>2000000?-25:0;
  }
- if (!tx.context[tx.consumer] && (d->word[3]&(0x8000u|CTX))) return -26;
+ if (!tx.context[tx.consumer] && (d->word[3]&(0x8000u|CTX))) {
+  tx.desc_arm=0;
+  return -26;
+ }
  tx.context[tx.consumer]=0;
  if (external) *external=tx.external[tx.consumer];
  tx.external[tx.consumer]=0;
@@ -713,7 +726,7 @@ int dma_arm_ref(unsigned slot,uint64_t physical) {
  return (!defer && desc_cache(2,d,DMA_STRIDE)) ? -20 : 0;
 }
 #ifdef R5S_ZC_WRITEBACK
-extern int dma_ref_invalidate(uint64_t physical);
+extern int dma_ref_invalidate(uint64_t physical, size_t length);
 #endif
 int dma_peek(unsigned *slot,uint64_t *physical,size_t *length,uint32_t *rx_protocol,int *external) {
  if (!slot || !physical || !length || !rx_protocol || !external) return -27;
@@ -735,7 +748,7 @@ int dma_peek(unsigned *slot,uint64_t *physical,size_t *length,uint32_t *rx_proto
    uintptr_t va=dma_ref_virtual(address);
    if (!va) return -27;
 #ifdef R5S_ZC_WRITEBACK
-   if (dma_ref_invalidate(address)) return -20;
+   if (dma_ref_invalidate(address, n)) return -20;
 #endif
    *rx_protocol=rx_protocol_of((const unsigned char *)va,n,status,d->word[1]);
    rx_ready_to_take[selected_rx]=1;

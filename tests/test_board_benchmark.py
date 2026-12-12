@@ -26,7 +26,10 @@ if "--queues" in sys.argv:
     sample = int(path.read_text()) if path.exists() else 0
     path.write_text(str(sample + 1))
     other = 8 - sample if os.environ.get("FIXTURE_COUNTER_RESET") else 8
-    print(json.dumps({"state": "live", "wan": {"rx_channel_retired_descriptors": [sample, other]},
+    calls = 0xffffffff if os.environ.get("FIXTURE_COUNTER_RESET") else sample * 11
+    print(json.dumps({"state": "live", "zc": {"cache_maintenance": calls},
+                   "wan": {"rx_channel_retired_descriptors": [sample, other], "tx_age_corrected": sample * 4,
+                           "worker_tx": {"budget_hits": sample, "ring_stalls": other}},
          "lan1": {"tx_queue_retired_descriptors": [sample * 3, sample * 5],
                   "rss": {"packets_per_queue": [sample * 7, sample * 9]}}}))
 else:
@@ -75,7 +78,9 @@ print(json.dumps({"end": {
             self.assertFalse(case["diagnostics_complete"])
             self.assertEqual(case["exit_code"], 0)
             self.assertEqual(case["queue_counter_deltas"], {
-                "wan": {"rx_channel_retired_descriptors": [2, None]},
+                "wan": {"rx_channel_retired_descriptors": [2, None], "tx_age_corrected": [8],
+                        "worker_tx_budget_hits": [2], "worker_tx_ring_stalls": [None]},
+                "zc": {"cache_maintenance": [None]},
                 "lan1": {"tx_queue_retired_descriptors": [6, 10], "rx_queue_packets": [14, 18]},
             })
             self.assertEqual(case["queue_counter_samples"], ["tcp-bidir-status-before.json", "tcp-bidir-status.json"])
@@ -85,3 +90,4 @@ print(json.dumps({"end": {
             case = json.loads((output / "summary.json").read_text())["cases"]["tcp-bidir"]
             self.assertTrue(case["diagnostics_complete"])
             self.assertEqual(case["queue_counter_deltas"]["wan"]["rx_channel_retired_descriptors"], [2, 0])
+            self.assertEqual(case["queue_counter_deltas"]["zc"]["cache_maintenance"], [22])

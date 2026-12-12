@@ -240,7 +240,8 @@ fn malformed_groups_reject_refs_and_count_invalid() {
     drain_first(&mut f, 1);
     assert_eq!(f.state.invalid, 1);
     assert_eq!(f.state_of(first.id()), zc::FREE);
-    assert_eq!(f.state_of(stray.id()), zc::FREE);
+    assert_eq!(f.state_of(stray.id()), zc::CPU);
+    assert_eq!(zc::RefQueue::pop(f.queue_base()).unwrap().unwrap().handle, stray.handle);
     assert_eq!((f.state.requests, f.dma.tx_inflight()), (0, 0));
 
     // Missing LAST: the queue runs dry mid-group.

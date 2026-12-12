@@ -88,7 +88,11 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
             words[326] = read(zc::C_GMAC_STALE);
             words[327] = read(zc::C_GMAC_GROUP_DEFERRED);
             words[358] = (1 << 31) | read(zc::C_GMAC_TX_PEAK);
-            words[359] = read(zc::C_GMAC_TX_PEAK + 1);
+            words[359] = if words[6] & (1 << 29) != 0 {
+                read(zc::C_GMAC_TX_PEAK + 1)
+            } else {
+                (1 << 31) | read(zc::C_GMAC_TX_AGE_CORRECTED).min(0x7fff_ffff)
+            };
         }
         if words_on_wire >= 368 {
             /* Schema 15: payload cache-maintenance calls (the NC payload

@@ -1231,6 +1231,55 @@ fn lan_worker(port: usize, frame: &[u8]) -> Option<Option<crate::zc::TransportPi
 }
 
 #[cfg(feature = "lan-port")]
+#[derive(Default)]
+struct RxStats {
+    frames: u32,
+    bytes: u32,
+    rejected: u32,
+}
+
+#[cfg(feature = "lan-port")]
+impl RxStats {
+    fn received(&mut self, length: usize) {
+        self.frames += 1;
+        self.bytes += length as u32;
+    }
+}
+
+#[cfg(feature = "lan-port")]
+impl Drop for RxStats {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        // Publish partial batches too when a register or DMA operation fails.
+        if self.frames != 0 {
+            crate::status(33).fetch_add(self.frames, Relaxed);
+            crate::status(34).fetch_add(self.bytes, Relaxed);
+        }
+        let consumed = self.frames + self.rejected;
+        if consumed != 0 {
+            crate::status(35).fetch_add(consumed, Relaxed);
+            crate::status(43).fetch_add(consumed, Relaxed);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "lan-port"))]
+#[test]
+fn rx_batch_preserves_frame_byte_and_rejection_counts() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let snapshot = || [33, 34, 35, 43].map(|index| crate::status(index).load(Relaxed));
+    let before = snapshot();
+    {
+        let mut stats = RxStats::default();
+        for _ in 0..64 { stats.received(1514); }
+        stats.rejected += 1;
+        assert_eq!(snapshot(), before);
+    }
+    let after = snapshot();
+    assert_eq!(core::array::from_fn(|i| after[i].wrapping_sub(before[i])), [64, 64*1514, 65, 65]);
+}
+
+#[cfg(feature = "lan-port")]
 fn serve<I: Registers>(
     dma: &mut B51Dma<I>, ring: &mut Ring<SLOTS>, rss_rings: &mut [Option<Ring<SLOTS>>; RX_QUEUES - 1],
     mut secondary_tx: Option<&mut Ring<SLOTS>>, identity: Identity,
@@ -1243,6 +1292,16 @@ fn serve<I: Registers>(
     const RX_MASK: u32 = 0xf << 19;
     #[cfg(feature = "zc")]
     const LAN_PORT: usize = cfg!(feature = "lan2") as usize;
+    #[cfg(feature = "zc")]
+    let notify_workers = || {
+        if zc::lan_fast_path() {
+            for worker in 0..4 {
+                if zc::RefQueue::claim_pending_wake(zc::fast_lan_requests(LAN_PORT, worker)) {
+                    sel4_microkit::Channel::new(10 + worker).notify();
+                }
+            }
+        }
+    };
     #[cfg(feature = "zc")]
     crate::zc::init(crate::zc::META_VA);
     const RX_BATCH: u32 = queue::batch(option_env!("R5S_B51_RX_BATCH"), 1);
@@ -1628,7 +1687,14 @@ fn serve<I: Registers>(
             if phy & 2 != 0 {
                 #[cfg(feature = "rx-gro")]
                 let mut ingress = zc::IngressBatch::new(zc::META_VA);
-                for _ in 0..rx_batch {
+                let mut stats = RxStats::default();
+                let mut reported = false;
+                for _index in 0..rx_batch {
+                    // Two RX passes can fill a single worker's queue before it wakes.
+                    #[cfg(feature = "zc")]
+                    if _index != 0 && _index % zc::LAN_WAKE_INTERVAL == 0 {
+                        notify_workers();
+                    }
                     #[cfg(feature = "rx-gro")]
                     {
                         let drops = ingress.flush_expired(|| ticks() / 24);
@@ -1661,10 +1727,7 @@ fn serve<I: Registers>(
                             Rx::External(slot, bus, length) => {
                                 pool_received = true;
                                 if RX_QUEUES > 1 { status(280 + queue_id).fetch_add(1, Relaxed); }
-                                status(33).fetch_add(1, Relaxed);
-                                status(34).fetch_add(length as u32, Relaxed);
-                                status(35).fetch_add(1, Relaxed);
-                                status(43).fetch_add(1, Relaxed);
+                                stats.received(length);
                                 // The reference is reconstructed from the buffer address
                                 // and its current ownership generation.
                                 let r = dma.external_physical(bus).ok().and_then(|pa| {
@@ -1755,14 +1818,16 @@ fn serve<I: Registers>(
                                         return Err(171);
                                     }
                                 }
-                                progress(10);
+                                if !reported {
+                                    progress(10);
+                                    reported = true;
+                                }
                                 busy = true;
                             }
                             Rx::Rejected => {
                                 pool_received = true;
-                                status(35).fetch_add(1, Relaxed);
+                                stats.rejected += 1;
                                 status(36).fetch_add(1, Relaxed);
-                                status(43).fetch_add(1, Relaxed);
                                 busy = true;
                             }
                             _ => {}
@@ -1803,10 +1868,7 @@ fn serve<I: Registers>(
                                 if drops != 0 { status(41).fetch_add(drops, Relaxed); }
                             }
                             if RX_QUEUES > 1 { status(280 + queue_id).fetch_add(1, Relaxed); }
-                            status(33).fetch_add(1, Relaxed);
-                            status(34).fetch_add(length as u32, Relaxed);
-                            status(35).fetch_add(1, Relaxed);
-                            status(43).fetch_add(1, Relaxed);
+                            stats.received(length);
                             let verified=if rx_checksum_requested() && length>=34 && frame[12..15]==[8,0,0x45] {
                                 ring.rx_transport_checksum()
                             } else {0};
@@ -1835,14 +1897,16 @@ fn serve<I: Registers>(
                                 crate::zc::add_copied_bytes(crate::zc::META_VA, length as u32);
                                 zc::count_rx_copy(PARTITION, length);
                             }
-                            progress(10);
+                            if !reported {
+                                progress(10);
+                                reported = true;
+                            }
                             busy = true;
                             true
                         }
                         Rx::Rejected => {
-                            status(35).fetch_add(1, Relaxed);
+                            stats.rejected += 1;
                             status(36).fetch_add(1, Relaxed);
-                            status(43).fetch_add(1, Relaxed);
                             busy = true;
                             true
                         }
@@ -1860,6 +1924,8 @@ fn serve<I: Registers>(
                     let drops = ingress.flush();
                     if drops != 0 { status(41).fetch_add(drops, Relaxed); }
                 }
+                #[cfg(feature = "zc")]
+                notify_workers();
             }
             if !busy { break; }
         }
@@ -1879,15 +1945,6 @@ fn serve<I: Registers>(
                     zc::retire_lan_token(zc::META_VA, zc::direct_lan_token(&r));
                     status(41).fetch_add(1, Relaxed);
                     busy = true;
-                }
-            }
-        }
-        #[cfg(feature = "zc")]
-        if zc::lan_fast_path() {
-            for worker in 0..4 {
-                let refs = zc::fast_lan_requests(LAN_PORT, worker);
-                if zc::RefQueue::depth(refs).is_ok_and(|depth| depth != 0) && zc::RefQueue::claim_wake(refs) {
-                    sel4_microkit::Channel::new(10 + worker).notify();
                 }
             }
         }

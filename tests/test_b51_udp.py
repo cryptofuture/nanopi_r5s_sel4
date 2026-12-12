@@ -13,6 +13,52 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class WanStatusClient(unittest.TestCase):
+    def test_speedtest_capture_alternates_and_omits_addresses(self):
+        capture = client["speedtest_samples"]
+        queue = {"state": "live", "lan1": {"rx_bytes": 2048}, "lan2": None,
+                 "wan": {"lease": "192.0.2.7", "worker_tx": {"ring_stalls": 5}}}
+        workers = {"state": "live", "worker_datapath": [{"upload_received": 2}]}
+        with patch.dict(capture.__globals__) as env, patch("time.sleep"), patch("time.monotonic") as clock:
+            clock.side_effect = [0, 0, 0, 0, .5, .5, .5, 1, 1, 1, 1.5, 1.5, 1.5, 2]
+            with patch.dict(env, fetch=unittest.mock.Mock(side_effect=[queue, workers, TimeoutError(), workers])):
+                result = capture("192.0.2.1", 2)
+                self.assertEqual([c.kwargs["workers"] for c in env["fetch"].call_args_list],
+                                 [False, True, False, True])
+        self.assertEqual(result[0]["lan1"], {"rx_bytes": 2048})
+        self.assertEqual(result[0]["wan"], {"worker_tx": {"ring_stalls": 5}})
+        self.assertEqual(result[1]["workers"], workers["worker_datapath"])
+        self.assertEqual(result[2]["missed"], "queues")
+
+    def test_queue_report_fits_mtu_and_distinguishes_single_channel_age_counter(self):
+        words = [0] * 364
+        words[7], words[25], words[26] = 6, 13, 3
+        words[358:360] = [0x80000012, 0x80000007]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+            peer.bind(("127.0.0.1", 0))
+            peer.settimeout(3)
+            def serve():
+                request, addr = peer.recvfrom(2048)
+                header = struct.pack("!4sHH8s", b"B51R", 1, 1, request[8:16])
+                peer.sendto(header + struct.pack("!364I", *words), addr)
+                lengths.append(len(request))
+            lengths = []
+            thread = threading.Thread(target=serve)
+            thread.start()
+            fetch = client["fetch"]
+            with patch.dict(fetch.__globals__, PORT=peer.getsockname()[1]):
+                result = fetch("127.0.0.1", 3, True, queues=True)
+            thread.join(4)
+        self.assertEqual(lengths, [1500 - 28])
+        self.assertEqual(result["wan"]["tx_age_corrected"], 7)
+        self.assertEqual(result["wan"]["tx_descriptor_peak_by_channel"], [18])
+        words[359] = 0
+        self.assertNotIn("tx_age_corrected", client["describe"](words)["wan"])
+        words[6] |= (1 << 28) | (1 << 29)
+        words[359] = 11
+        dual = client["describe"](words)["wan"]
+        self.assertNotIn("tx_age_corrected", dual)
+        self.assertEqual(dual["tx_descriptor_peak_by_channel"], [18, 11])
+
     def test_client_retries_live_report_and_decodes_terminal_snapshot(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
             peer.bind(("127.0.0.1", 0))

@@ -50,6 +50,7 @@ for index, rate in enumerate(args.udp_rate, 1):
 
 
 if args.case:
+    cases["tcp-bidir-1"] = ["--bidir"]
     unknown = set(args.case) - cases.keys()
     if unknown:
         parser.error(f"Unknown test names {sorted(unknown)}")
@@ -95,18 +96,24 @@ def queue_deltas(before_file, after_file):
     if any(not isinstance(sample, dict) or sample.get("state") != "live" for sample in (before, after)):
         return None
     result = {}
-    for port in ("wan", "lan1", "lan2"):
+    for port in ("wan", "lan1", "lan2", "zc"):
         start, end = (sample.get(port) for sample in (before, after))
         if not isinstance(start, dict) or not isinstance(end, dict):
             continue
+        if port == "wan" and all(isinstance(s.get("worker_tx"), dict) for s in (start, end)):
+            start, end = (s | {"worker_tx_" + k: v for k, v in s["worker_tx"].items()}
+                          for s in (start, end))
         for key in ("rx_allocation_failures", "rx_copied_packets", "rx_copied_bytes",
                     "rx_queue_drops", "tx_queue_drops", "dma_drops", "rx_completed", "tx_completed",
                     "rx_unavailable_events", "nat_copy_checksum_bypass",
+                    "cache_maintenance", "tx_route_blocked", "tx_stale_revision", "tx_tso_deferred", "tx_age_corrected",
+                    "worker_tx_notifications", "worker_tx_dequeued", "worker_tx_queue_full",
+                    "worker_tx_budget_hits", "worker_tx_ring_stalls", "worker_tx_wake_passes",
                     "learning_submitted", "learning_upload_drops"):
             old, new = start.get(key), end.get(key)
             if type(old) is int and type(new) is int:
-                saturated = key.startswith(("rx_allocation", "rx_copied")) and new == 0xffffffff
-                result.setdefault(port, {})[key] = [new - old if new >= old and not saturated else None]
+                limit = 0x7fffffff if key == "tx_age_corrected" else 0xffffffff
+                result.setdefault(port, {})[key] = [new - old if 0 <= old <= new < limit else None]
         pairs = {key: (start.get(key), end.get(key)) for key in (
             "tx_channel_retired_descriptors", "rx_channel_retired_descriptors", "tx_queue_retired_descriptors")}
         if isinstance(start.get("rss"), dict) and isinstance(end.get("rss"), dict):

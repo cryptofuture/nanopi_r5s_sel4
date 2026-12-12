@@ -45,7 +45,8 @@ def fetch(host, timeout, live, scheduler=False, rss=False, lan_tx=False, queues=
     deadline = time.monotonic() + timeout
     last = None
     step = 0
-    schema = 352 if workers else 368 if queues else 348 if lan_tx else 346 if rss else 336 if scheduler else WORD_SIZES[0]
+    # 364 words plus the diagnostic, UDP and IPv4 headers fill the 1500-byte MTU.
+    schema = 352 if workers else 364 if queues else 348 if lan_tx else 346 if rss else 336 if scheduler else WORD_SIZES[0]
     required = 14 if workers else 11 if queues else 10 if lan_tx else 9 if rss else 8 if scheduler else None
     failures = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -76,13 +77,46 @@ def fetch(host, timeout, live, scheduler=False, rss=False, lan_tx=False, queues=
                 failures += 1
                 # A schema mismatch never draws a reply; step down one size.
                 if queues and schema >= 360:
-                    schema -= 4 if schema in (364, 368) else 2
+                    schema -= 4 if schema == 364 else 2
                 if required is None and failures >= 3 and step + 1 < len(WORD_SIZES):
                     step += 1
                     schema = WORD_SIZES[step]
                     failures = 0
             time.sleep(max(0, min(0.3, deadline - time.monotonic())))
     raise TimeoutError(f"No terminal B51 report from {host}" if last else f"No valid B51 reply from {host}")
+
+
+def speedtest_samples(host, seconds):
+    lan = ("speed_mbps", "rx_packets", "rx_bytes", "rx_queue_drops", "rx_unavailable_events",
+           "rx_errors", "rx_allocation_failures", "rx_copied_packets", "tx_completed")
+    fields = {
+        "lan1": lan, "lan2": lan,
+        "wan": ("speed_mbps", "worker_tx", "tx_age_corrected", "tx_route_blocked", "tx_tso_deferred",
+                "tx_channel_retired_descriptors", "rx_channel_retired_descriptors", "dma_drops"),
+        "zc": ("queue_drops", "allocation_failures", "ownership_errors", "mapping_failures"),
+    }
+    start = time.monotonic()
+    samples = []
+    while time.monotonic() - start < seconds:
+        workers = len(samples) % 2 == 1
+        try:
+            data = fetch(host, 1, True, queues=not workers, workers=workers)
+            if data["state"] != "live":
+                raise ValueError("Speedtest capture requires a live debug router")
+            if workers:
+                sample = {"workers": data["worker_datapath"]}
+            else:
+                sample = {}
+                for name, keys in fields.items():
+                    values = data.get(name) or {}
+                    sample[name] = {key: values[key] for key in keys if key in values}
+        except TimeoutError:
+            sample = {"missed": "workers" if workers else "queues"}
+        samples.append(dict(seconds=round(time.monotonic() - start, 3), **sample))
+        time.sleep(max(0, min(0.5, start + seconds - time.monotonic())))
+    if not any("wan" in sample for sample in samples):
+        raise TimeoutError("No queue reports received. Check the debug router address.")
+    return samples
 
 
 if __name__ == "__main__":
@@ -93,13 +127,19 @@ if __name__ == "__main__":
     mode.add_argument("--rss", action="store_true", help="request RTL8125 per-queue counters from an RSS image")
     mode.add_argument("--queues", action="store_true", help="request GMAC and RTL8125 descriptor counts by queue")
     mode.add_argument("--workers", action="store_true", help="request directional worker and rejection counters")
+    mode.add_argument("--speedtest", type=int, metavar="SECONDS", help="sample upload counters during an external speed test")
     mode.add_argument("--lan-tx", action="store_true", help="request direct LAN TX backlog per worker")
     parser.add_argument("--live", action="store_true", help="return the first available checkpoint, including waiting or terminal")
     parser.add_argument("--timeout", type=float, default=150, help="overall deadline in seconds")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("timeout must be finite and positive")
+    if args.speedtest is not None and args.speedtest < 2:
+        parser.error("speedtest capture needs at least two seconds")
     try:
-        print(json.dumps(fetch(args.router_ip, args.timeout, args.live, args.scheduler, args.rss, args.lan_tx, args.queues, args.workers), indent=2))
+        if args.speedtest:
+            print(json.dumps(speedtest_samples(args.router_ip, args.speedtest)))
+        else:
+            print(json.dumps(fetch(args.router_ip, args.timeout, args.live, args.scheduler, args.rss, args.lan_tx, args.queues, args.workers), indent=2))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")

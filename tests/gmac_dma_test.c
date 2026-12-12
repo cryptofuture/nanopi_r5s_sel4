@@ -40,7 +40,10 @@ uintptr_t dma_ref_virtual(uint64_t physical) {
 }
 #ifdef R5S_ZC_WRITEBACK
 static unsigned ref_invalidations, fail_ref_invalidation;
-int dma_ref_invalidate(uint64_t physical) {
+static size_t invalidated_length;
+int dma_ref_invalidate(uint64_t physical, size_t length) {
+ assert(length>=14 && length<=1514);
+ invalidated_length=length;
  assert(dma_ref_virtual(physical));
  ref_invalidations++;
  return fail_ref_invalidation;
@@ -80,7 +83,7 @@ void hw_write(unsigned region,unsigned offset,uint32_t value) {
   while (tx_hw!=tail) {
    struct dma_desc *d=(void *)(device+tx_hw*DMA_STRIDE);
    assert(d->word[3]&0x80000000);
-   unsigned length=d->word[2];assert(length>=60 && length<=1514);
+   unsigned length=d->word[2]&~(1u<<31);assert(length>=60 && length<=1514);
    uint32_t start=0x24000000+DMA_TX_BUFFER;
    if (d->word[0]>=start && d->word[0]<start+DMA_SLOTS*DMA_BUFFER) {
     assert(d->word[0]==0x24000000+DMA_TX_BUFFER+tx_hw*DMA_BUFFER);
@@ -137,19 +140,19 @@ int main(void) {
  regs[0x110/4]=0x51;
  regs[0]=1u<<13;assert(dma_start()==0);
 #ifdef R5S_GMAC_HYBRID_IRQ
- const unsigned irq_mask=(1u<<15)|(1u<<6);
+ const unsigned irq_mask=(1u<<15)|(1u<<6)|1u;
  struct dma_desc *first=(void *)(device+DMA_RX_DESC);
  assert(first->word[3]&(1u<<30));
  assert(regs[0x1134/4]==0);
  dma_irq_end();
  assert(regs[0x1134/4]==irq_mask);
- regs[0x1160/4]=irq_mask|1;
+ regs[0x1160/4]=irq_mask|2;
  dma_irq_begin();
- assert(regs[0x1134/4]==0 && regs[0x1160/4]==1);
+ assert(regs[0x1134/4]==0 && regs[0x1160/4]==2);
  regs[0x1160/4]|=irq_mask;
  dma_irq_end();
- assert(regs[0x1134/4]==irq_mask && regs[0x1160/4]==(irq_mask|1));
- assert(!dma_allowed(0,0x1160,1));
+ assert(regs[0x1134/4]==irq_mask && regs[0x1160/4]==(irq_mask|2));
+ assert(dma_allowed(0,0x1160,1) && !dma_allowed(0,0x1160,2));
  assert(dma_stop()==0 && regs[0x1134/4]==0);
  regs[0x110/4]=0x41;
  assert(dma_start()==0);
@@ -163,7 +166,7 @@ int main(void) {
  assert((regs[0x1004/4]&~(1u<<11))==0x0408400e);
  assert(dma_stop()==0);
  drop_axi_mixed=1;
- assert(dma_start()==0 && (regs[0x1004/4]&~(1u<<11))==0x0002000e);
+ assert(dma_start()==0 && (regs[0x1004/4]&~(1u<<11))==0x0408000e);
  assert(dma_stop()==0);
  drop_axi_mixed=0;
  regs[0x110/4]=0x41;
@@ -348,7 +351,7 @@ assert(cache_calls>64 && (regs[0]&(1u<<13)));
  calls=cache_calls;
  assert(dma_peek(&s,&p,&l,&pr,&external)==1);
 #ifdef R5S_ZC_WRITEBACK
- assert(ref_invalidations==invalidations+2);
+ assert(ref_invalidations==invalidations+2 && invalidated_length==100);
 #endif
  assert(s==0 && p==EXT0 && l==100 && external==1);
 #ifdef R5S_WAN_RX_CHECKSUM
@@ -384,12 +387,11 @@ assert(cache_calls>64 && (regs[0]&(1u<<13)));
  s=99;external=-1;
  assert(dma_peek(&s,&p,&l,&pr,&external)==0);  /* private slot: not peek's */
  assert(s==2 && external==0 && l==60);         /* *external=0 is reported */
-#ifdef R5S_WAN_RX_CHECKSUM
- assert(pr==17);
-#else
  assert(pr==0);
+ assert(dma_receive(output,sizeof(output))==60);
+#ifdef R5S_WAN_RX_CHECKSUM
+ assert(dma_rx_checksum_protocol==17);
 #endif
- assert(dma_receive(output,sizeof(output))==60);  /* dma_receive consumes it */
  assert(output[12]==8 && output[23]==17);
  assert(dma_receive(output,sizeof(output))==0);   /* never steals external */
  assert(dma_peek(&s,&p,&l,&pr,&external)==1 && s==3 && external==1 && l==80);
@@ -397,6 +399,18 @@ assert(cache_calls>64 && (regs[0]&(1u<<13)));
  complete_private(4,60);
  assert(dma_arm_ref(4,EXT0+3*EXT_BUFFER)==0);
  complete_ref(4,EXT0+3*EXT_BUFFER,13);
+#ifdef R5S_ZC_WRITEBACK
+ invalidations=ref_invalidations;
+ struct dma_desc *completion=(void *)(device+DMA_RX_DESC+4*DMA_STRIDE);
+ assert(dma_peek(&s,&p,&l,&pr,&external)==-26);
+ completion->word[3]=0x30000000u|1515;
+ assert(dma_peek(&s,&p,&l,&pr,&external)==-26 && ref_invalidations==invalidations);
+ completion->word[3]=0x30000000u|14;
+ assert(dma_peek(&s,&p,&l,&pr,&external)==1 && invalidated_length==14);
+ completion->word[3]=0x30000000u|1514;
+ assert(dma_peek(&s,&p,&l,&pr,&external)==1 && invalidated_length==1514);
+ completion->word[3]=0x30000000u|13;
+#endif
  assert(dma_peek(&s,&p,&l,&pr,&external)==-26 && s==4 && external==1);
  assert(dma_take_ref(s,p)==0);
  assert(dma_peek(&s,&p,&l,&pr,&external)==0);
