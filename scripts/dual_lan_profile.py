@@ -248,6 +248,7 @@ def optimization_options():
         "R5S_GMAC_COPIED_CHECKSUM": ("0", "1"),
         "R5S_GMAC_WORKER_TX": ("0", "1"),
         "R5S_GMAC_HYBRID_IRQ": ("0", "1"),
+        "R5S_B51_MSIX": ("0", "1"),
         "R5S_QUEUE_PAD": ("0", "1"),
         "R5S_IDLE_YIELD": ("0", "1"),
         "R5S_ZC_CACHE": ("nc", "writeback"),

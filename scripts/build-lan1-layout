@@ -157,6 +157,7 @@ if smp:
                   '#elif defined(CONFIG_PLAT_ROCKPRO64)')
     with (root / 'patches/router/sel4-rtl8125-normal-nc.patch').open('rb') as patch:
         subprocess.run(['patch', '--batch', '--fuzz=0', '-p1'], cwd=work / 'sel4', stdin=patch, check=True)
+    subprocess.run([sys.executable, root / 'scripts/apply-its-patch', work], check=True)
     if wide_ring or writeback:
         vspace = work / 'sel4/src/arch/arm/64/kernel/vspace.c'
         trace.replace(vspace, '(R5S_DESC_BASE + 2 * BIT(seL4_LargePageBits))', hex(shared_pa if writeback else nc_end) + 'ul')
@@ -361,6 +362,8 @@ if hybrid_irq:
     channel = ET.SubElement(system, 'channel')
     ET.SubElement(channel, 'end', pd='heartbeat', id='2')
     ET.SubElement(channel, 'end', pd='gmac', id='15')
+# RTL8125 MSI-X via GICv3 ITS (LPI 8192 = event0 / RX, 8193 = event1 / TX).
+b51_msix = options.get("R5S_B51_MSIX") == "1"
 ET.SubElement(system, 'memory_region', name='gpio2', phys_addr='0xfe750000', size='0x1000')
 ET.SubElement(system.find("protection_domain[@name='gmac']"), 'map',
               mr='gpio2', vaddr='0x50007000', perms='rw', cached='false')
@@ -416,6 +419,9 @@ pd = ET.SubElement(system, 'protection_domain', name='lan1', stack_size='0x8000'
 ET.SubElement(pd, 'program_image', path='provider.elf')
 ET.SubElement(pd, 'map', mr='lan1_dma', vaddr='0x62000000', perms='rw', cached='false', setvar_vaddr='LAN1_VA')
 ET.SubElement(pd, 'setvar', region_paddr='lan1_dma', symbol='LAN1_PA')
+if b51_msix:
+    ET.SubElement(pd, 'irq', irq='8192', id='17', trigger='edge')
+    ET.SubElement(pd, 'irq', irq='8193', id='18', trigger='edge')
 ET.SubElement(pd, 'map', mr='pcie_status', vaddr='0x41000000', perms='rw')
 for pa, va, size in windows:
     region = system.find(f"memory_region[@phys_addr='{pa}']")
@@ -445,6 +451,9 @@ if dual:
         ET.SubElement(second, 'map', attrs)
     ET.SubElement(second, 'setvar', region_paddr='lan2_dma', symbol='LAN1_PA')
     ET.SubElement(second, 'map', mr='pcie_status', vaddr='0x41100000', perms='r')
+    if b51_msix:
+        ET.SubElement(second, 'irq', irq='8194', id='17', trigger='edge')
+        ET.SubElement(second, 'irq', irq='8195', id='18', trigger='edge')
 if repair is not None:
     for index, owner in enumerate(('lan1', 'lan2')):
         domain = system.find(f"protection_domain[@name='{owner}']")

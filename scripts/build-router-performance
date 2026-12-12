@@ -82,6 +82,16 @@ profiles["h4-signal-fastpath"] = profiles["h4-production"] | dict(
 profiles["h4-benchmark"] = profiles["h4-debug"] | dict(
     R5S_SDK_CONFIG="benchmark", R5S_LAN_B51_UDP="1",
 )
+# EL0 DC CVAC/CIVAC for owned WB payloads (docs/low-level-throughput.md).
+# AfterRx invalidate stays seL4. Compare against h4-production on the board.
+profiles["h4-el0"] = profiles["h4-production"] | dict(
+    R5S_ZC_USER_CACHE="1",
+)
+# GICv3 ITS + RTL8125 MSI-X (docs/gic-its-msix.md). Falls back to poll if LPIs
+# do not fire; compare against h4-production on the board.
+profiles["h4-msix"] = profiles["h4-production"] | dict(
+    R5S_B51_MSIX="1",
+)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("profile", choices=profiles)
 parser.add_argument("destination", type=Path)
