@@ -309,6 +309,7 @@ int main(void) {
   assert(dma_send_tso(&r)==-20 && hw_writes==before);}
  fail_cache=0;
  assert(exp_pop==exp_push);
+ assert(dma_stop()==0 && dma_start()==0);
  /* ---- test 7: cache ownership (private maintained, external never) ---- */
  {
   uint32_t priv0=BASE+DMA_TX_BUFFER+32*DMA_BUFFER,priv1=BASE+DMA_TX_BUFFER+40*DMA_BUFFER;
@@ -318,7 +319,7 @@ int main(void) {
   r.frags[1].physical=EXT0+0x20000;r.frags[1].length=20000;
   send_tso_ok(&r,5);
   assert(cache_tx_buffer_calls==ct0); /* all-external: no buffer maintenance */
-  assert(cache_calls==cc0+10); /* observe+clean per descriptor only */
+  assert(cache_calls==cc0+5); /* one clean per CPU-owned descriptor */
   assert(ext[0]==0x5a && ext[0x20000]==0x5a); /* never memset */
   drain(5);
   ct0=cache_tx_buffer_calls;cc0=cache_calls;
@@ -328,7 +329,7 @@ int main(void) {
   send_tso_ok(&r,5);
   /* first desc + inline chunk + 2 payload chunks: 4 private ranges cleaned */
   assert(cache_tx_buffer_calls==ct0+4);
-  assert(cache_calls==cc0+10+4);
+  assert(cache_calls==cc0+5+4);
   drain(5);
   assert(cache_ext_calls==0);
  }
@@ -443,7 +444,7 @@ int main(void) {
  r=valid_request();r.tso_id=18;send_tso_ok(&r,3);drain(3);
  /* ring corruption: stale device ownership at the next slot is -26 */
  {
-  struct dma_desc *d=(void *)(device+pslot*DMA_STRIDE);
+  struct dma_desc *d=(void *)(cpu+pslot*DMA_STRIDE);
   d->word[3]=0x80000000u;
   unsigned before=hw_writes,f0=exp_push;
   r=valid_request();r.tso_id=19;

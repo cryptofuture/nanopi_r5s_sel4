@@ -6,16 +6,18 @@ mkdir -p out/router-integrated/logs
 output=$(mktemp -d "$PWD/out/router-integrated/logs/host-tests.XXXXXXXX")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
 cargo test --offline --manifest-path router-core/Cargo.toml > "$output/core-tests.log" 2>&1
 cargo test --offline --release --manifest-path router-core/Cargo.toml --features integrated-lan -- --nocapture > "$output/ethernet-tests.log" 2>&1
 rustc --edition 2021 --test drivers/rtl8125/lib.rs -o "$work/pcie"
 "$work/pcie" > "$output/pcie-tests.log"
-rustc --edition 2021 --test pds/gmac_dma_corrected/src/zc.rs -o "$work/zc"
-"$work/zc" > "$output/zc-tests.log"
+rustc --edition 2024 --test pds/gmac_dma_corrected/src/zc.rs -o "$work/zc"
+# These suites share one simulated protection domain's pending counters.
+"$work/zc" --test-threads=1 > "$output/zc-tests.log"
 rustc --edition 2021 --test tests/tso_testgen_test.rs -o "$work/tso"
 "$work/tso" > "$output/tso-tests.log"
-rustc --edition 2021 --test tests/tso_lan_test.rs -o "$work/tso-lan"
-"$work/tso-lan" > "$output/tso-lan-tests.log"
+rustc --edition 2024 --test tests/tso_lan_test.rs -o "$work/tso-lan"
+"$work/tso-lan" --test-threads=1 > "$output/tso-lan-tests.log"
 rustc --edition 2021 --test tests/gmac_queue_test.rs -o "$work/gmac-queue"
 "$work/gmac-queue" > "$output/gmac-queue-tests.log"
 rustc --edition 2021 --test pds/gmac_dma_corrected/src/rk3568_clock.rs -o "$work/clocks"

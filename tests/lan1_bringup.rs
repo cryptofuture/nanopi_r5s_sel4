@@ -37,6 +37,7 @@ mod queue {
     pub fn pop(_: usize, _: u32, frame: &mut [u8]) -> Result<usize, ()> {
         POPPED.with(|n| {
             if n.get() == 112 { return Ok(0); }
+            if n.get() == 8 && DOWN_SAMPLES.with(Cell::get) == 0 { return Ok(0); }
             frame[..60].fill(n.get());
             n.set(n.get() + 1);
             Ok(60)

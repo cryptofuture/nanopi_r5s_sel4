@@ -251,6 +251,7 @@ def optimization_options():
         "R5S_QUEUE_PAD": ("0", "1"),
         "R5S_IDLE_YIELD": ("0", "1"),
         "R5S_ZC_CACHE": ("nc", "writeback"),
+        "R5S_ZC_USER_CACHE": ("0", "1"),
         "R5S_ZC_POOL_BUFFERS": ("512", "1024"),
         "R5S_ZERO_COPY": ("0", "1"),
         "R5S_ZC_TX_CHECKSUM": ("0", "1"),

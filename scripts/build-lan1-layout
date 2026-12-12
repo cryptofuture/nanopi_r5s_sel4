@@ -192,6 +192,11 @@ if smp:
     trace.run(sdk_cmd, dest / 'logs/sdk.log')
     sdk = work / 'microkit/release/microkit-sdk-2.4.0'
 kernel = sdk / f'board/nanopi_r5s_trace/{sdk_config}/elf/sel4.elf'
+if options.get("R5S_ZC_USER_CACHE") == "1":
+    config = (kernel.parent.parent / 'include/kernel/gen_config.h').read_text()
+    if not (writeback and re.search(r'^#define CONFIG_AARCH64_USER_CACHE_ENABLE\s+1$', config, re.M)
+            and re.search(r'^#define CONFIG_L1_CACHE_LINE_SIZE_BITS\s+6$', config, re.M)):
+        sys.exit("User cache maintenance requires write-back payloads, EL0 cache access and 64-byte lines")
 if not smp and sha256(kernel) != 'f8e01a56ff62d97a5d86b6486aeb4a251fd8561dc07043c4d21f3d549097d3ec':
     sys.exit('Unexpected Normal-NC kernel')
 firmware = root / 'firmware/rtl_nic/rtl8125b-2.fw'

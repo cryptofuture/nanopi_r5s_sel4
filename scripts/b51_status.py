@@ -328,6 +328,8 @@ def describe(words):
                 tx_descriptor_peak_by_channel=[word & 0x7fffffff
                     for word in words[358:358 + report["wan"].get("tx_channels", 1)]],
             )
+            if report["wan"].get("tx_channels", 1) == 1 and words[359] & (1 << 31):
+                report["wan"]["tx_age_corrected"] = words[359] & 0x7fffffff
         return report
     if len(words) == 368 and words[25] == 15:
         legacy = list(words[:364])

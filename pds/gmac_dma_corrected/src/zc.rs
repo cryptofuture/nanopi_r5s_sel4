@@ -94,6 +94,7 @@ pub const C_GMAC_ROUTE_BLOCKED: usize = 55;
 pub const C_GMAC_STALE: usize = 56;
 pub const C_GMAC_GROUP_DEFERRED: usize = 57;
 pub const C_GMAC_TX_PEAK: usize = 58;
+pub const C_GMAC_TX_AGE_CORRECTED: usize = 60;
 
 // Metadata layout, offsets from the metadata region base. All access goes
 // through the helpers below; the layout tracks `BUFFERS` (512 or 1024).
@@ -166,6 +167,7 @@ pub const Q_LAN2_TX: usize = 7; // logical_lan -> lan2
 
 /// Reference queue geometry: header then `COUNT` packed entries.
 pub const RQ_COUNT: u32 = 64;
+pub const LAN_WAKE_INTERVAL: u32 = RQ_COUNT / 4;
 const PADDED: bool = match option_env!("R5S_QUEUE_PAD") {
     Some(value) => matches!(value.as_bytes(), b"1"),
     None => false,
@@ -345,6 +347,7 @@ pub fn count_n(meta: usize, index: usize, n: u32) {
 /// the end of each service pass.
 pub fn flush_counts(meta: usize) {
     for (index, cell) in PENDING.iter().enumerate() {
+        if cell.load(Ordering::Relaxed) == 0 { continue; }
         let n = cell.swap(0, Ordering::Relaxed);
         if n != 0 {
             add(counter(meta, index), n);
@@ -942,6 +945,10 @@ impl RefQueue {
         word(base, RQ_WAKE).swap(1, Ordering::AcqRel) == 0
     }
 
+    pub fn claim_pending_wake(base: usize) -> bool {
+        Self::depth(base).is_ok_and(|depth| depth != 0) && Self::claim_wake(base)
+    }
+
     pub fn rearm_wake(base: usize) {
         word(base, RQ_WAKE).swap(0, Ordering::AcqRel);
     }
@@ -1435,6 +1442,26 @@ pub fn lan_route(base: usize, ip: u32, now: u64) -> Result<Option<([u8; 6], usiz
     Ok(route)
 }
 
+pub fn wan_tx_expired(batch_ms: u32, created_ms: u32, read_ms: impl FnOnce() -> u32) -> bool {
+    if batch_ms.wrapping_sub(created_ms) < 1000 { return false; }
+    // A worker can enqueue after the GMAC pass sampled its clock.
+    if read_ms().wrapping_sub(created_ms) >= 1000 { return true; }
+    count(META_VA, C_GMAC_TX_AGE_CORRECTED);
+    false
+}
+
+#[test]
+fn wan_tx_rechecks_apparent_expiry_after_publication() {
+    assert!(!wan_tx_expired(100, 101, || 101));
+    assert!(!wan_tx_expired(u32::MAX, 0, || 1));
+    assert!(!wan_tx_expired(999, 0, || panic!()));
+    assert!(!wan_tx_expired(2, u32::MAX, || panic!()));
+    assert!(wan_tx_expired(1000, 0, || 1000));
+    assert!(wan_tx_expired(100, 101, || 1101));
+    assert!(wan_tx_expired(100, 102, || 101));
+    assert!(wan_tx_expired(999, u32::MAX, || 999));
+}
+
 pub fn publish_wan_route(base: usize, revision: u32, mac: [u8; 6], until: u64) {
     word(base, 0).fetch_add(1, Ordering::AcqRel);
     word(base, 4).store(revision, Ordering::Relaxed);
@@ -1629,20 +1656,33 @@ pub enum PayloadCache {
     BeforeTx(usize),
 }
 
-pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
-    #[cfg(all(target_arch = "aarch64", target_os = "none",
+fn payload_cache_range(id: u32, operation: PayloadCache) -> Result<(usize, usize), ()> {
+    let start = payload_cache_address(id).ok_or(())?;
+    let length = match operation {
+        PayloadCache::BeforeRx => BUFFER,
+        PayloadCache::AfterRx(length) | PayloadCache::BeforeTx(length) => length,
+    };
+    if !(1..=BUFFER).contains(&length) { return Err(()); }
+    Ok((start, start + length.next_multiple_of(64)))
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none",
               any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
-    if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) {
-        let start = payload_cache_address(r.id()).ok_or(())?;
-        let length = match operation {
-            PayloadCache::BeforeRx => BUFFER,
-            PayloadCache::AfterRx(length) | PayloadCache::BeforeTx(length) => length,
-        };
-        if length == 0 || length > BUFFER {
-            return Err(());
+fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(), ()> {
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // Invalidate-only is privileged. Cleaning after RX could overwrite device data.
+    if option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_)) {
+        unsafe {
+            for line in (start..end).step_by(64) {
+                if matches!(operation, PayloadCache::BeforeRx) {
+                    core::arch::asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags));
+                } else {
+                    core::arch::asm!("dc cvac, {}", in(reg) line, options(nostack, preserves_flags));
+                }
+            }
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
         }
-        let end = start + ((length + 63) & !63);
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    } else {
         let error = sel4::with_ipc_buffer_mut(|buffer| {
             let raw = buffer.inner_mut();
             match operation {
@@ -1652,9 +1692,18 @@ pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
             }
         });
         if error != 0 { return Err(()); }
-        barrier::dma_publish();
-        count(META_VA, C_CACHE_MAINTENANCE);
-        return Ok(());
+    }
+    barrier::dma_publish();
+    count(META_VA, C_CACHE_MAINTENANCE);
+    Ok(())
+}
+
+pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
+    #[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+    if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) {
+        let (start, end) = payload_cache_range(r.id(), operation)?;
+        return maintain_range(start, end, operation);
     }
     let _ = (r, operation);
     // The Normal-NC policy needs no maintenance. Under the write-back policy
@@ -1667,53 +1716,83 @@ pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
     Ok(())
 }
 
-/// Clean a burst of TX-bound buffers with one cache syscall (write-back
-/// policy). Pool IDs ascend within a burst, so one Clean over [min, max] beats
-/// one syscall per buffer: the operation only writes back dirty lines
-/// (data-preserving) and cache maintenance is local to this core, so
-/// intervening buffers are unaffected. Spans above 64 KiB fall back to
-/// per-buffer maintenance.
-pub fn maintain_payload_tx_span(refs: &[Ref]) -> Result<(), ()> {
+fn tx_ranges(refs: &[Ref], sizes: &[usize], mut clean: impl FnMut(usize, usize) -> Result<(), ()>) -> Result<(), ()> {
+    if refs.len() != sizes.len() { return Err(()); }
+    let mut i = 0;
+    while i < refs.len() {
+        let id = refs[i].id();
+        let size = sizes[i];
+        if size == 0 {
+            i += 1;
+            continue;
+        }
+        if !(14..=1514).contains(&size) { return Err(()); }
+        let mut start = payload_cache_address(id).ok_or(())?;
+        let mut end = start + size.max(60).next_multiple_of(64);
+        i += 1;
+        // Only the two owned halves of one page can share a clean operation.
+        if i < refs.len() && refs[i].id() == (id ^ 1) && (14..=1514).contains(&sizes[i]) {
+            let next = payload_cache_address(refs[i].id()).ok_or(())?;
+            start = start.min(next);
+            end = end.max(next + sizes[i].max(60).next_multiple_of(64));
+            i += 1;
+        }
+        clean(start, end)?;
+    }
+    Ok(())
+}
+
+pub fn maintain_payload_tx_span(refs: &[Ref], sizes: &[usize]) -> Result<(), ()> {
     #[cfg(all(target_arch = "aarch64", target_os = "none",
               any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
     if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) {
-        if refs.is_empty() {
-            return Ok(());
-        }
-        let mut start = usize::MAX;
-        let mut end = 0usize;
-        for r in refs {
-            let base = payload_cache_address(r.id()).ok_or(())?;
-            start = start.min(base);
-            end = end.max(base + BUFFER);
-        }
-        if end - start > 65536 {
-            for r in refs {
-                maintain_payload(r, PayloadCache::BeforeTx(BUFFER))?;
-            }
-            return Ok(());
-        }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        let error = sel4::with_ipc_buffer_mut(|buffer| {
-            let raw = buffer.inner_mut();
-            raw.seL4_ARM_VSpace_Clean_Data(3, start as _, end as _)
+        return tx_ranges(refs, sizes, |start, end| {
+            maintain_range(start, end, PayloadCache::BeforeTx(end - start))
         });
-        if error != 0 {
-            return Err(());
-        }
-        barrier::dma_publish();
-        count_n(META_VA, C_CACHE_MAINTENANCE, refs.len() as u32);
-        return Ok(());
     }
-    let _ = refs;
+    let _ = (refs, sizes);
     if matches!(option_env!("R5S_ZC_CACHE"), Some(v) if matches!(v.as_bytes(), b"writeback")) {
         return Err(());
     }
     Ok(())
 }
 
+#[test]
+fn tx_ranges_skip_unprepared_buffers_and_never_bridge_pages() {
+    let run = |ids: &[u32], sizes: &[usize]| {
+        let refs: Vec<_> = ids.iter().map(|&id| Ref::new(id, 1)).collect();
+        let mut ranges = Vec::new();
+        tx_ranges(&refs, sizes, |start, end| {
+            ranges.push((start - POOL_VA, end - POOL_VA));
+            Ok(())
+        }).unwrap();
+        ranges
+    };
+    assert_eq!(run(&[0, 1], &[1514, 1514]), [(0, 3584)]);
+    assert_eq!(run(&[1, 0], &[1514, 1514]), [(0, 3584)]);
+    assert_eq!(run(&[1, 2], &[14, 65]), [(2048, 2112), (4096, 4224)]);
+    assert_eq!(run(&[0, 1, 4], &[60, 0, 60]), [(0, 64), (8192, 8256)]);
+    assert_eq!(run(&[0, 0], &[60, 60]), [(0, 64), (0, 64)]);
+    assert!(tx_ranges(&[Ref::new(0, 1)], &[1515], |_, _| panic!()).is_err());
+    assert!(tx_ranges(&[Ref::new(0, 1)], &[60], |_, _| Err(())).is_err());
+}
+
 fn payload_cache_address(id: u32) -> Option<usize> {
     (id < BUFFERS as u32).then(|| POOL_VA + id as usize * BUFFER)
+}
+
+#[test]
+fn payload_maintenance_rounds_within_the_owned_buffer() {
+    use PayloadCache::*;
+    let id = BUFFERS as u32 - 1;
+    let start = payload_cache_address(id).unwrap();
+    for (op, bytes) in [(BeforeRx, BUFFER), (BeforeTx(60), 64), (BeforeTx(64), 64),
+                        (AfterRx(65), 128), (BeforeTx(1514), 1536)] {
+        assert_eq!(payload_cache_range(id, op), Ok((start, start + bytes)));
+    }
+    assert!(payload_cache_range(id, BeforeTx(0)).is_err());
+    assert!(payload_cache_range(id, AfterRx(BUFFER + 1)).is_err());
+    assert!(payload_cache_range(id + 1, BeforeRx).is_err());
 }
 
 #[test]
@@ -1832,7 +1911,7 @@ mod tests {
         let base = meta.base();
         assert!(lan_token_settled(base, 2, 42));
         let first = arm_lan_token(base, 2, 42);
-        assert_eq!(first, 2 << 8 | 42);
+        assert_eq!(first, ((2 << 8) | 42) + 1);
         let second = arm_lan_token(base, 2, 42);
         let other = arm_lan_token(base, 1, 42);
         assert!(!lan_token_settled(base, 2, 42));
@@ -2044,12 +2123,25 @@ mod tests {
         fn new() -> Self {
             let words = (0..META_BYTES / 4).map(|_| AtomicU32::new(0)).collect();
             let meta = Self { words };
+            for cell in &PENDING { cell.store(0, Ordering::Relaxed); }
             init(meta.base());
             meta
         }
         fn base(&self) -> usize {
             self.words.as_ptr() as usize
         }
+    }
+
+    #[test]
+    fn sparse_counter_flush_publishes_each_delta_once() {
+        let meta = Meta::new();
+        let base = meta.base();
+        count_n(base, C_TX_COMPLETED, 64);
+        count(base, C_CACHE_MAINTENANCE);
+        flush_counts(base);
+        flush_counts(base);
+        assert_eq!(counter(base, C_TX_COMPLETED).load(Ordering::Relaxed), 64);
+        assert_eq!(counter(base, C_CACHE_MAINTENANCE).load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2061,6 +2153,7 @@ mod tests {
         submit(base, &r).unwrap();
         cancel_stopped_tx(base, &r).unwrap();
         assert_eq!(status(base, r.id()).0, FREE);
+        flush_counts(base);
         assert_eq!(counter(base, C_DROPPED).load(Ordering::Relaxed), 1);
         assert_eq!(counter(base, C_TX_COMPLETED).load(Ordering::Relaxed), 0);
         assert!(cancel_stopped_tx(base, &r).is_err());
@@ -2101,6 +2194,31 @@ mod tests {
             assert!(!wan_fast_packet(&frame, true));
         }
         assert!(!wan_fast_packet(&frame[..30], true));
+    }
+
+    #[test]
+    fn lan_upload_wakes_during_burst_and_on_short_tail() {
+        let memory: Vec<AtomicU32> = (0..RQ_BYTES / 4).map(|_| AtomicU32::new(0)).collect();
+        let base = memory.as_ptr() as usize;
+        let mut consumed = 0;
+        let mut drain = || {
+            assert!(RefQueue::claim_pending_wake(base));
+            assert!(!RefQueue::claim_pending_wake(base));
+            RefQueue::rearm_wake(base);
+            while let Some(frame) = RefQueue::pop(base).unwrap() {
+                assert_eq!(frame.meta, consumed);
+                consumed += 1;
+            }
+            assert!(!RefQueue::claim_pending_wake(base));
+        };
+        let total = 2 * RQ_COUNT + 1;
+        for i in 0..total {
+            if i != 0 && i % LAN_WAKE_INTERVAL == 0 { drain(); }
+            let frame = Ref { meta: i, ..Ref::new(1, 40) };
+            assert_eq!(RefQueue::push(base, &frame), Ok(true));
+        }
+        drain();
+        assert_eq!(consumed, total);
     }
 
     #[test]
@@ -2226,6 +2344,7 @@ mod tests {
         assert_eq!(status(base, r.id()), (TX_DMA, r.generation()));
         assert_eq!(complete(base, &r), Ok(()));
         assert_eq!(status(base, r.id()), (FREE, r.generation()));
+        flush_counts(base);
         assert_eq!(counter(base, C_OWNERSHIP_ERRORS).load(Ordering::Relaxed), 0);
     }
 
@@ -2240,6 +2359,7 @@ mod tests {
         assert_eq!(complete(base, &r), Err(()));
         assert_eq!(submit(base, &r), Ok(()));
         assert_eq!(submit(base, &r), Err(()));
+        flush_counts(base);
         assert_eq!(counter(base, C_OWNERSHIP_ERRORS).load(Ordering::Relaxed), 3);
     }
 
@@ -2259,6 +2379,7 @@ mod tests {
         assert_eq!(publish(base, &first), Err(()));
         assert_eq!(reject(base, &first), Err(()));
         assert_eq!(status(base, second.id()), (RX_DMA, second.generation()));
+        flush_counts(base);
         assert_eq!(counter(base, C_OWNERSHIP_ERRORS).load(Ordering::Relaxed), 2);
     }
 
@@ -2289,6 +2410,7 @@ mod tests {
         let r = alloc(base, PARTITION_LAN1).unwrap();
         assert_eq!(recycle(base, &r), Ok(()));
         assert_eq!(status(base, r.id()), (FREE, r.generation()));
+        flush_counts(base);
         assert_eq!(counter(base, C_RX_RECYCLED).load(Ordering::Relaxed), 1);
         assert_eq!(counter(base, C_FORWARDED).load(Ordering::Relaxed), 0);
     }
@@ -2350,6 +2472,7 @@ mod tests {
         assert_eq!(translate(&Addressing::Identity32, 0x1_0000_0000, 2048, base), None);
         assert_eq!(translate(&Addressing::Identity32, 0xffff_f800, 2048, base), Some(0xffff_f800));
         assert_eq!(translate(&Addressing::Identity32, 0xffff_f801, 2048, base), None);
+        flush_counts(base);
         assert_eq!(counter(base, C_MAPPING_FAILURES).load(Ordering::Relaxed), 5);
     }
 
@@ -2409,6 +2532,7 @@ mod tests {
                 std::thread::yield_now();
             }
         });
+        flush_counts(base);
         assert_eq!(counter(base, C_OWNERSHIP_ERRORS).load(Ordering::Relaxed), 0);
     }
 
@@ -2434,6 +2558,7 @@ mod tests {
                 });
             }
         });
+        flush_counts(base);
         assert_eq!(counter(base, C_TX_COMPLETED).load(Ordering::Relaxed), 3 * 64);
         assert_eq!(counter(base, C_OWNERSHIP_ERRORS).load(Ordering::Relaxed), 3 * 64);
         let (used, free, _) = occupancy(base);

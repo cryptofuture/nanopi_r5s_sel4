@@ -2,6 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/env
+# The host fixtures share one protection domain's counter staging area.
+export RUST_TEST_THREADS=1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 rustc --edition 2024 --crate-type rlib --crate-name rtl8125 drivers/rtl8125/lib.rs -o "$work/librtl8125.rlib"
@@ -38,4 +40,4 @@ done
 R5S_PROJECT_ROOT=$PWD rustc --edition 2024 --test --cfg 'feature="lan-dhcp"' --cfg 'feature="lan-port"' \
   --cfg 'feature="tx-no-close"' tests/lan1_bringup.rs --extern rtl8125="$work/librtl8125.rlib" \
   --extern r5s_router_core="$work/libr5s_router_core.rlib" -o "$work/lan-port"
-"$work/lan-port" pipelined_port_survives_link_flap_and_preserves_stalled_buffers
+"$work/lan-port" pipelined_port_survives_link_flap_and_preserves_stalled_buffers rx_batch_preserves_frame_byte_and_rejection_counts

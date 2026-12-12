@@ -232,18 +232,16 @@ impl Worker {
     fn prepare_wan_ref_burst(records: &mut [zc::Ref], mac: [u8; 6]) {
         let mut sizes = [0usize; tso::TSO_MAX_FRAGS];
         let mut transports = [false; tso::TSO_MAX_FRAGS];
-        let mut usable = [false; tso::TSO_MAX_FRAGS];
+        if records.len() > sizes.len() { return; }
         for (index, record) in records.iter().enumerate() {
-            if index == sizes.len() { break; }
             if let Some((size, transport)) = Self::wan_ref_payload(record, mac) {
                 sizes[index] = size;
                 transports[index] = transport;
-                usable[index] = true;
             }
         }
-        let spanned = zc::maintain_payload_tx_span(records).is_ok();
+        let spanned = zc::maintain_payload_tx_span(records, &sizes[..records.len()]).is_ok();
         for (index, record) in records.iter_mut().enumerate() {
-            if index == sizes.len() || !usable[index] { continue; }
+            if sizes[index] == 0 { continue; }
             let size = sizes[index];
             let cleaned = if spanned { Ok(()) }
                 else { zc::maintain_payload(record, zc::PayloadCache::BeforeTx(size.max(60))) };
@@ -867,6 +865,12 @@ impl Handler for Worker {
                     if limit == 0 { continue; }
                     let Some((frames, refs)) = routes[index] else { continue };
                     let (count, dropped) = self.drain(now, frames, refs, limit);
+                    if zc::activate_wan_lanes(core::mem::take(&mut self.pending_wan_lanes))
+                        && zc::WORKER_TX_EVENT_DRIVEN
+                    {
+                        zc::count(zc::META_VA, zc::WORKER_TX_WAKEUPS);
+                        sel4_microkit::Channel::new(1).notify();
+                    }
                     // A short drain empties the route: zero the snapshot so
                     // this pass does not re-poll it (a producer push during
                     // the drain re-arms the wake and the next pass picks it up).
@@ -900,13 +904,6 @@ impl Handler for Worker {
                     drops += 1;
                 }
             }
-        }
-        #[cfg(feature = "zc")]
-        if zc::activate_wan_lanes(core::mem::take(&mut self.pending_wan_lanes))
-            && zc::WORKER_TX_EVENT_DRIVEN
-        {
-            zc::count(zc::META_VA, zc::WORKER_TX_WAKEUPS);
-            sel4_microkit::Channel::new(1).notify();
         }
         if received > 0 {
             counter(ID,0).fetch_add(received,Relaxed);

@@ -802,7 +802,7 @@ fn tx_worker_wan(lane:usize,enabled:bool,now:u64,limit:u32,revision:Option<u32>,
     continue;
    };
    let created=zc::RefQueue::peek_at(refs,1).ok().flatten().map_or(0,|next| next.meta);
-   let stale=!enabled || (now as u32).wrapping_sub(created)>=1000
+   let stale=!enabled || zc::wan_tx_expired(now as u32,created,||(hw_us()/1000) as u32)
      || revision.is_some_and(|current| current!=head.epoch);
    let gateway=(!stale && revision==Some(head.epoch)).then_some(gateway).flatten();
    if !stale && gateway.is_none() {
@@ -829,7 +829,7 @@ fn tx_worker_wan(lane:usize,enabled:bool,now:u64,limit:u32,revision:Option<u32>,
    processed+=1;
    break;
   }
-  let expired=!enabled || (now as u32).wrapping_sub(head.meta)>=1000;
+  let expired=!enabled || zc::wan_tx_expired(now as u32,head.meta,||(hw_us()/1000) as u32);
   let matches=revision==Some(head.epoch);
   let mac=if matches && !expired {gateway}else{None};
   if mac.is_none() && !expired && revision.is_none_or(|current| current==head.epoch) {
@@ -1000,8 +1000,11 @@ fn submit_tso_request(lane:usize,request:&tso::TsoRequest,refs:&[Option<zc::Ref>
   && request.head_len as u32+request.payload_len.min(u32::from(request.mss))<=1514
   && let Some(slot)=outstanding().iter().position(Option::is_none)
  {
-  for r in refs.iter().flatten() {
-   if zc::maintain_payload(r, zc::PayloadCache::BeforeTx(zc::BUFFER)).is_err() {fatal(20);}
+  for (index, fragment) in request.frags[..usize::from(request.nfrags)].iter().enumerate() {
+   let Some(r)=refs[index].as_ref() else {fatal(40)};
+   if zc::buffer_physical(zc::POOL_PA,r.id())!=Some(fragment.physical)
+    || !(1..=zc::BUFFER as u32).contains(&fragment.length) {fatal(40);}
+   if zc::maintain_payload(r, zc::PayloadCache::BeforeTx(fragment.length as usize)).is_err() {fatal(20);}
   }
   outstanding()[slot]=Some(Outstanding{id:request.tso_id,refs:*refs});
   let result=unsafe {dma_send_tso(request as *const tso::TsoRequest)};
@@ -1115,9 +1118,10 @@ fn fatal(reason:u32)->! {
 }
 #[cfg(all(feature="rawio", feature="zc"))]
 #[unsafe(no_mangle)]
-extern "C" fn dma_ref_invalidate(physical: u64) -> i32 {
+extern "C" fn dma_ref_invalidate(physical: u64, length: usize) -> i32 {
+ if !(14..=1514).contains(&length) {return 1;}
  match pool_ref(physical, zc::RX_DMA) {
-  Some(r) if zc::maintain_payload(&r, zc::PayloadCache::AfterRx(zc::BUFFER)).is_ok() => 0,
+  Some(r) if zc::maintain_payload(&r, zc::PayloadCache::AfterRx(length)).is_ok() => 0,
   _ => 1,
  }
 }
