@@ -5,7 +5,7 @@ Usage:
   scripts/stage-handoff OUT_DIR [OUT_DIR...]
   scripts/stage-handoff --all          # every out/** directory that has a .img
 
-Copies front/public/downloads/tools.tar.gz and writes SHA256SUMS covering the
+Refreshes the status client in the bundled tools and writes SHA256SUMS covering the
 image(s) plus tools.tar.gz so the website flash steps work from that folder:
 
   sha256sum -c --ignore-missing SHA256SUMS
@@ -13,8 +13,9 @@ image(s) plus tools.tar.gz so the website flash steps work from that folder:
   python3 scripts/verify-image r5s-rtl8125-lan-repair.img
 """
 import argparse
-import shutil
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,7 +35,19 @@ def stage(directory: Path) -> dict:
         raise SystemExit(f'not a directory: {directory}')
     if not TOOLS.is_file():
         raise SystemExit(f'missing {TOOLS}')
-    shutil.copyfile(TOOLS, directory / 'tools.tar.gz')
+    # The published client predates the board's MSI-X status fields.
+    client = ('scripts/read-b51-udp', 'scripts/b51_status.py')
+    if directory == TOOLS.parent.resolve():
+        raise SystemExit('cannot stage over the published tool archive')
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        archive = Path(tmp) / 'tools.tar.gz'
+        with tarfile.open(TOOLS) as source, tarfile.open(archive, 'w:gz') as output:
+            for item in source:
+                if item.isfile() and item.name not in client and '__pycache__' not in Path(item.name).parts:
+                    output.addfile(item, source.extractfile(item))
+            for name in client:
+                output.add(ROOT / name, arcname=name)
+        archive.replace(directory / archive.name)
     entries = [(sha256(directory / 'tools.tar.gz'), 'tools.tar.gz')]
     images = []
     for name in IMAGE_NAMES:

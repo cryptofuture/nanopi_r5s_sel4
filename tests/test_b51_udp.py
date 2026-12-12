@@ -13,6 +13,17 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class WanStatusClient(unittest.TestCase):
+    def test_worker_msix_notifications(self):
+        words = [0] * 352
+        words[7], words[25], words[26] = 6, 14, 3
+        self.assertNotIn("msix", client["describe"](words))
+        words[348:] = [0xc0000007, 11, 0x80000000, 0x80000006]
+        ports = client["describe"](words)["msix"]
+        self.assertEqual(ports["lan1"], dict(enabled=True, rx_notifications=7, tx_notifications=11))
+        self.assertFalse(ports["lan2"]["enabled"])
+        self.assertEqual(ports["lan2"]["polling_fallback"], "interrupt mode")
+        self.assertEqual(ports["lan2"]["tx_notifications"], 0)
+
     def test_speedtest_capture_alternates_and_omits_addresses(self):
         capture = client["speedtest_samples"]
         queue = {"state": "live", "lan1": {"rx_bytes": 2048}, "lan2": None,

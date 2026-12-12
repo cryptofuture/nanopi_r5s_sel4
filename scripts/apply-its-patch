@@ -4,11 +4,10 @@
 Applies after the Normal-NC patch. Adds:
   - src/arch/arm/machine/gic_v3_its.{c,h}
   - ITS kernel device mapping
-  - MAX_IRQ covering LPI 8192..8223
-  - gicv3_init hook + LPI-aware mask
+  - MAX_IRQ covering LPI slots 284..287
+ - lazy ITS setup, LPI delivery and acknowledgement
 """
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -72,51 +71,60 @@ if 'arm,gic-v3-its' not in text:
 
 cfg = sel4 / 'src/plat/rk3568/config.cmake'
 text = cfg.read_text()
-text = text.replace('MAX_IRQ 283', 'MAX_IRQ 8223')
+text = text.replace('MAX_IRQ 283', 'MAX_IRQ 287')
 if 'gic_v3_its.c' not in text:
     text = text.replace(
         'CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/l2c_nop.c',
         'CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/gic_v3_its.c src/arch/arm/machine/l2c_nop.c')
-if 'gic_v3_its.c' not in text or 'MAX_IRQ 8223' not in text:
+if 'gic_v3_its.c' not in text or 'MAX_IRQ 287' not in text:
     sys.exit('failed to register gic_v3_its.c / MAX_IRQ in config.cmake')
 cfg.write_text(text)
 
-# 3) gic_v3.c: include + init + LPI mask/no-op enable for high INTIDs.
+def edit(path, old, new):
+    data = path.read_text()
+    if data.count(old) != 1:
+        sys.exit(f'{path}: expected one occurrence of {old!r}')
+    path.write_text(data.replace(old, new))
+
 src = sel4 / 'src/arch/arm/machine/gic_v3.c'
-text = src.read_text()
-if 'gic_v3_its.h' not in text:
-    text = text.replace('#include <arch/machine/gic_v3.h>',
-                        '#include <arch/machine/gic_v3.h>\n#include <arch/machine/gic_v3_its.h>')
-if 'r5s_its_init' not in text:
-    text = text.replace('BOOT_CODE void initIRQController(void)\n{\n    dist_init();\n}',
-                        'BOOT_CODE void initIRQController(void)\n{\n    dist_init();\n'
-                        '#ifdef CONFIG_PLAT_RK3568\n    r5s_its_init();\n#endif\n}')
-src.write_text(text)
-
-# 4) gic_v3.h: LPI-aware maskInterrupt (GICD enable bits do not cover LPIs).
 hdr = sel4 / 'include/arch/arm/arch/machine/gic_v3.h'
-text = hdr.read_text()
-needle = '''static inline void maskInterrupt(bool_t disable, irq_t irq)
-{
-#if defined ENABLE_SMP_SUPPORT
-    assert(!(IRQ_IS_PPI(irq)) || (IRQT_TO_CORE(irq) == getCurrentCPUIndex()));
-#endif
-'''
-insert = '''static inline void maskInterrupt(bool_t disable, irq_t irq)
-{
-    word_t hw_irq = IRQT_TO_IRQ(irq);
-    /* LPIs are masked by ITS/ITT validity, not GICD_ISENABLER. */
-    if (hw_irq >= 8192u) {
+edit(hdr, '#include "gic_common.h"', '''#include "gic_common.h"
+#include "gic_v3_its.h"
+#undef IS_IRQ_VALID
+#define IS_IRQ_VALID(x) (((x) & IRQ_MASK) < SPECIAL_IRQ_START || R5S_IS_LPI((x) & IRQ_MASK))''')
+edit(hdr, '#define IRQ_MASK MASK(16u)', '#define IRQ_MASK MASK(24u)')
+edit(hdr, '        irq = CORE_IRQ_TO_IRQT(CURRENT_CPU_INDEX(), active_irq[CURRENT_CPU_INDEX()] & IRQ_MASK);',
+     '''        word_t id = active_irq[CURRENT_CPU_INDEX()] & IRQ_MASK;
+        if (R5S_IS_IRQ(id)) {
+            gic_enable_clr(id);
+            SYSTEM_WRITE_WORD(ICC_EOIR1_EL1, id);
+            isb();
+            SYSTEM_WRITE_WORD(ICC_DIR_EL1, id);
+            active_irq[CURRENT_CPU_INDEX()] = IRQ_NONE;
+            return irqInvalid;
+        }
+        irq = CORE_IRQ_TO_IRQT(CURRENT_CPU_INDEX(), R5S_IS_LPI(id) ? id - R5S_LPI_BASE + R5S_IRQ_BASE : id);''')
+for name in ('setIRQTarget', 'setIRQTrigger'):
+    start = src.read_text().split('void ' + name + '(', 1)[1].split('{', 1)[0]
+    sig = 'void ' + name + '(' + start + '{'
+    edit(src, sig, sig + '\n    if (R5S_IS_IRQ(IRQT_TO_IRQ(irq))) { return; }')
+for sig, action in [('maskInterrupt(bool_t disable, irq_t irq)', 'disable'),
+                    ('deactivateInterrupt(irq_t irq)', 'false')]:
+    start = 'static inline void ' + sig + '\n{'
+    edit(hdr, start, start + '''
+    if (R5S_IS_IRQ(IRQT_TO_IRQ(irq))) {
+        r5s_lpi_mask(IRQT_TO_IRQ(irq), ''' + action + ''');
         return;
-    }
-#if defined ENABLE_SMP_SUPPORT
-    assert(!(IRQ_IS_PPI(irq)) || (IRQT_TO_CORE(irq) == getCurrentCPUIndex()));
-#endif
-'''
-if 'hw_irq >= 8192u' not in text:
-    if needle not in text:
-        sys.exit('maskInterrupt pattern not found')
-    text = text.replace(needle, insert, 1)
-    hdr.write_text(text)
-
+    }''')
+start = 'static inline void ackInterrupt(irq_t irq)\n{'
+edit(hdr, start, start + '''
+    if (R5S_IS_IRQ(IRQT_TO_IRQ(irq))) {
+        word_t id = IRQT_TO_IRQ(irq) - R5S_IRQ_BASE + R5S_LPI_BASE;
+        assert((active_irq[CURRENT_CPU_INDEX()] & IRQ_MASK) == id);
+        r5s_lpi_mask(IRQT_TO_IRQ(irq), true);
+        active_irq[CURRENT_CPU_INDEX()] = IRQ_NONE;
+        SYSTEM_WRITE_WORD(ICC_EOIR1_EL1, id);
+        isb();
+        return;
+    }''')
 print(f'ITS support installed in {sel4}')

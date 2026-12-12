@@ -152,7 +152,7 @@ Sources (`940180f^..HEAD` plus the final uncommitted set):
 | TSO / scatter-gather | Implemented and host-tested (HW_FEATURE1 gate, sw fallback) | Implemented and host-tested (no-close TX) | Same B51 path |
 | RSS | Unverified capability for this instance | Implemented and host-tested; board verification pending | Same B51 path |
 | Multiple RX/TX queues | Capability-gated opt-in provisioning; board verification pending | 2/4 RX queues host-tested; 2nd polled TX queue opt-in; board pending | Same B51 path |
-| Interrupt moderation | Optional hybrid RX IRQ host-tested; physical delivery pending | No MSI-X/ITS in the native image — bounded polling | Same limitation |
+| Interrupt moderation | Optional hybrid RX IRQ host-tested; physical delivery pending | [MSI-X and ITS](gic-its-msix.md) opt-in, delivery pending | Same limitation |
 | DMA burst | PBL 8/16/32, PBLX8, RK3568 AXI, EAME selectable and host-tested | B51 TX/RX burst maxed in vendor settings | Same B51 path |
 | Zero-copy | Implemented and host-tested | Implemented and host-tested | Implemented and host-tested |
 | VLAN insert/strip | Hardware present; not enabled — workload has no VLANs (documented inapplicability) | Hardware present; not enabled (same) | Same |
@@ -215,8 +215,8 @@ No step of this workflow writes any device from the build host.
   egress, GRO-TSO, write-back payloads, MPS/MRRS changes, EAME) require the
   board qualification sequence before production use; defaults keep them off in
   `combined` except those already listed in the profile table.
-- B51 MSI-X interrupt moderation is blocked by the missing ARM GIC ITS service
-  in the native image; bounded polling is the implemented alternative.
+- B51 MSI-X and GIC ITS require board measurements of interrupt delivery
+  and forwarding cost. Descriptor polling continues in both profiles.
 - Dedicated DDR and thermal telemetry need additional platform evidence.
 - Host tests cannot prove real DMA coherency; the software ownership model is
   verified, hardware behavior is not.

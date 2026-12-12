@@ -911,6 +911,14 @@ fn rq_tail(base: usize) -> &'static AtomicU32 {
     word(base, RQ_TAIL)
 }
 
+pub const LAN_RX_COUNT: u32 = 128;
+const _: () = assert!(0x3100 + RQ_ENTRIES + LAN_RX_COUNT as usize * core::mem::size_of::<Ref>() <= 0x4000);
+
+fn capacity(base: usize) -> u32 {
+    let offset = base.wrapping_sub(fast_lan_requests(0, 0));
+    if offset < 8 * 0x4000 && offset % 0x4000 == 0 { LAN_RX_COUNT } else { RQ_COUNT }
+}
+
 impl RefQueue {
     pub fn push_copy(base: usize, copy: impl FnOnce() -> Result<bool, ()>) -> Result<bool, ()> {
         Self::push_copy_at(base, 0, 0, copy)
@@ -925,7 +933,7 @@ impl RefQueue {
 
     pub fn push_copy_token_at(base: usize, revision: u32, token: u32,
                               copy: impl FnOnce() -> Result<bool, ()>) -> Result<bool, ()> {
-        if Self::depth(base)? == RQ_COUNT || !copy()? {
+        if Self::depth(base)? == capacity(base) || !copy()? {
             return Ok(false);
         }
         Self::push(base, &Ref {
@@ -935,7 +943,7 @@ impl RefQueue {
 
     pub fn push_copy_at(base: usize, revision: u32, time: u32,
                         copy: impl FnOnce() -> Result<bool, ()>) -> Result<bool, ()> {
-        if Self::depth(base)? == RQ_COUNT || !copy()? {
+        if Self::depth(base)? == capacity(base) || !copy()? {
             return Ok(false);
         }
         Self::push(base, &Ref { flags: FLAG_COPY, epoch: revision, meta: time, ..Ref::new(0, 0) })
@@ -963,14 +971,14 @@ impl RefQueue {
         let head = rq_head(base).load(Ordering::Relaxed);
         let tail = rq_tail(base).load(Ordering::Acquire);
         let pending = head.wrapping_sub(tail);
-        if pending > RQ_COUNT {
+        if pending > capacity(base) {
             return Err(());
         }
-        if refs.len() > (RQ_COUNT - pending) as usize {
+        if refs.len() > (capacity(base) - pending) as usize {
             return Ok(false);
         }
         for (offset, r) in refs.iter().enumerate() {
-            let index = head.wrapping_add(offset as u32) % RQ_COUNT;
+            let index = head.wrapping_add(offset as u32) % capacity(base);
             let slot = base + RQ_ENTRIES + index as usize * core::mem::size_of::<Ref>();
             unsafe { core::ptr::write_volatile(slot as *mut Ref, *r); }
         }
@@ -986,7 +994,7 @@ impl RefQueue {
         let tail = rq_tail(base).load(Ordering::Relaxed);
         let head = rq_head(base).load(Ordering::Acquire);
         let pending = head.wrapping_sub(tail);
-        if pending > RQ_COUNT {
+        if pending > capacity(base) {
             return Err(());
         }
         if offset >= pending {
@@ -996,7 +1004,7 @@ impl RefQueue {
     }
 
     fn read_slot(base: usize, cursor: u32) -> Ref {
-        let slot = base + RQ_ENTRIES + (cursor % RQ_COUNT) as usize * core::mem::size_of::<Ref>();
+        let slot = base + RQ_ENTRIES + (cursor % capacity(base)) as usize * core::mem::size_of::<Ref>();
         unsafe { core::ptr::read_volatile(slot as *const Ref) }
     }
 
@@ -1013,7 +1021,7 @@ impl RefQueue {
     pub fn pop_pair_if(base: usize, compatible: impl FnOnce([Ref; 2]) -> bool) -> Result<Option<[Ref; 2]>, ()> {
         let tail = rq_tail(base).load(Ordering::Relaxed);
         let pending = rq_head(base).load(Ordering::Acquire).wrapping_sub(tail);
-        if pending > RQ_COUNT { return Err(()); }
+        if pending > capacity(base) { return Err(()); }
         if pending < 2 { return Ok(None); }
         let pair = [Self::read_slot(base, tail), Self::read_slot(base, tail.wrapping_add(1))];
         if pair.iter().any(|entry| entry.flags & FLAG_COPY != 0) || !compatible(pair) {
@@ -1027,7 +1035,7 @@ impl RefQueue {
         let head = rq_head(base).load(Ordering::Acquire);
         let tail = rq_tail(base).load(Ordering::Acquire);
         let pending = head.wrapping_sub(tail);
-        if pending > RQ_COUNT {
+        if pending > capacity(base) {
             Err(())
         } else {
             Ok(pending)
@@ -1215,6 +1223,29 @@ pub fn reap_transport_pins(worker: usize, cursor: &mut usize,
         }
         lock.store(0, Ordering::Release);
     }
+}
+
+pub fn publish_upload_rate(worker: usize, now: u64, elapsed: u64, packets: u32) {
+    let rate = (u64::from(packets) / elapsed.max(1)).min(LAN_RX_COUNT as u64) as u32;
+    word(STEERING_LOAD, worker * 64 + 4).store(rate, Ordering::Relaxed);
+    word(STEERING_LOAD, worker * 64 + 8).store(now as u32, Ordering::Release);
+}
+
+fn upload_cost(depth: u32, rate: u32, age: u32) -> u32 {
+    if age > 20 { depth } else { depth.saturating_add(rate.min(LAN_RX_COUNT)) }
+}
+
+pub fn upload_pressure(worker: usize, depth: u32, now: u32) -> u32 {
+    let stamp = word(STEERING_LOAD, worker * 64 + 8).load(Ordering::Acquire);
+    let rate = word(STEERING_LOAD, worker * 64 + 4).load(Ordering::Relaxed);
+    upload_cost(depth, rate, now.wrapping_sub(stamp))
+}
+
+#[test]
+fn new_uploads_avoid_busy_workers_without_penalizing_idle_ones() {
+    assert!(upload_cost(1, 4, 5) < upload_cost(0, 18, 5));
+    assert_eq!(upload_cost(1, 18, 21), 1);
+    assert!(upload_cost(128, 0, 0) > upload_cost(0, 30, 1));
 }
 
 pub fn publish_steering_load(worker: usize, active: u32) {
@@ -2194,6 +2225,20 @@ mod tests {
             assert!(!wan_fast_packet(&frame, true));
         }
         assert!(!wan_fast_packet(&frame[..30], true));
+    }
+
+    #[test]
+    fn only_lan_ingress_gets_two_batches() {
+        use super::*;
+        for worker in 0..4 {
+            for port in 0..2 {
+                assert_eq!(capacity(fast_lan_requests(port, worker)), 128);
+                assert_eq!(capacity(worker_lan_refs(port, worker)), 64);
+            }
+            assert_eq!(capacity(fast_wan_requests(worker)), 64);
+            assert_eq!(capacity(worker_wan_refs(worker)), 64);
+        }
+        assert_eq!(capacity(fast_lan_requests(2, 0)), 64);
     }
 
     #[test]
