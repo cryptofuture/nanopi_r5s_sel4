@@ -105,6 +105,8 @@ def speedtest_samples(host, seconds):
                 raise ValueError("Speedtest capture requires a live debug router")
             if workers:
                 sample = {"workers": data["worker_datapath"]}
+                if "msix" in data:
+                    sample["msix"] = data["msix"]
             else:
                 sample = {}
                 for name, keys in fields.items():

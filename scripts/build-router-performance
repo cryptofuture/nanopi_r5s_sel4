@@ -92,6 +92,7 @@ profiles["h4-el0"] = profiles["h4-production"] | dict(
 profiles["h4-msix"] = profiles["h4-production"] | dict(
     R5S_B51_MSIX="1",
 )
+profiles["h4-msix-debug"] = profiles["h4-debug"] | dict(R5S_B51_MSIX="1")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("profile", choices=profiles)
 parser.add_argument("destination", type=Path)

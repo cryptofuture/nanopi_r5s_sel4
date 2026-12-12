@@ -502,6 +502,9 @@ pub unsafe fn prepare<I: Registers>(
     let cplus = cplus | if rx_checksum_requested() {1<<5} else {0};
     chip.io.write16(BAR + 0xe0, cplus & CPCMD_MASK).map_err(|_| 166u32)?;
     chip.mac_setup().map_err(|_| 163u32)?;
+    #[cfg(all(feature = "lan-port", feature = "zc"))]
+    chip.io.write8(BAR + 0x50, 0).map_err(|_| 163u32)?;
+    #[cfg(not(all(feature = "lan-port", feature = "zc")))]
     let start = ticks();
     loop {
         if chip.ocp(false, 0xa402, None)? & 0x24 == 0x24
@@ -509,11 +512,16 @@ pub unsafe fn prepare<I: Registers>(
         {
             break;
         }
-        if ticks().wrapping_sub(start) > 24_000_000 * 90 {
-            return Err(165);
+        #[cfg(all(feature = "lan-port", feature = "zc"))]
+        sel4::r#yield();
+        #[cfg(not(all(feature = "lan-port", feature = "zc")))]
+        {
+            if ticks().wrapping_sub(start) > 24_000_000 * 90 { return Err(165); }
+            chip.io.delay_us(1000);
         }
-        chip.io.delay_us(1000);
     }
+    #[cfg(all(feature = "lan-port", feature = "zc"))]
+    chip.io.write8(BAR + 0x50, 0xc0).map_err(|_| 163u32)?;
     #[cfg(feature = "lan-dhcp")]
     crate::status(6).store(
         chip.io.read16(BAR + 0x6c).map_err(|_| 165u32)?.into(),
@@ -698,6 +706,13 @@ pub unsafe fn prepare<I: Registers>(
         crate::status(277).store(endpoint.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
         crate::status(278).store(root.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(all(feature = "lan-port", not(test)))]
+    if option_env!("R5S_B51_MSIX") == Some("1") {
+        let mut ep = DirectEndpoint { io: *regs, dbi: DBI, config_aperture: CONFIG, buses: BUSES };
+        let (vectors, fallback) = crate::msix::prepare(&mut ep, BAR, RX_QUEUES, TX_QUEUES).map_err(|_| 173u32)?;
+        crate::status(291).store(fallback, core::sync::atomic::Ordering::Release);
+        crate::status(288).store(vectors, core::sync::atomic::Ordering::Release);
+    }
     regs.write32(DBI + 4, 6).map_err(|_| 173u32)?;
     if regs.read32(DBI + 4).map_err(|_| 173u32)? & 7 != 6 {
         return Err(173);
@@ -791,6 +806,13 @@ pub fn shutdown<I: Registers>(io: &mut I, identity: Identity) -> bool {
 }
 
 fn stop_and_drain<I: Registers>(io: &mut I, identity: Identity) -> bool {
+    #[cfg(all(feature = "lan-port", not(test)))]
+    if option_env!("R5S_B51_MSIX") == Some("1")
+        && crate::status(288).load(core::sync::atomic::Ordering::Acquire) != 0 {
+        let mut ep = DirectEndpoint { io, dbi: DBI, config_aperture: CONFIG, buses: BUSES };
+        if crate::msix::stop(&mut ep, BAR).is_err() { return false; }
+        crate::status(288).store(0, core::sync::atomic::Ordering::Release);
+    }
     let stopped = identity.supported_method() == Some(Method::B51)
         && mac::reset(io, BAR, identity.pci_id).is_ok();
     let accessible = pcie::set_endpoint_command(io, DBI, CONFIG, BUSES, 2).is_ok();
@@ -1220,14 +1242,26 @@ fn tx_checksum_options(frame: &[u8]) -> u32 {
 }
 
 #[cfg(all(feature = "lan-port", feature = "zc"))]
-fn lan_worker(port: usize, frame: &[u8]) -> Option<Option<crate::zc::TransportPin>> {
+fn lan_worker(port: usize, frame: &[u8], now: u64) -> Option<Option<crate::zc::TransportPin>> {
     use crate::zc;
     use r5s_router_core::steering;
     if !zc::lan_fast_path() { return None; }
     let (key, hash) = steering::direct_lan_endpoint(frame)?;
     Some(zc::pin_transport(key, hash, |worker| {
-        zc::RefQueue::depth(zc::fast_lan_requests(port, worker)).unwrap_or(zc::RQ_COUNT)
+        let depth = zc::RefQueue::depth(zc::fast_lan_requests(port, worker)).unwrap_or(zc::LAN_RX_COUNT);
+        zc::upload_pressure(worker, depth, now as u32)
     }))
+}
+
+#[cfg(feature = "lan-port")]
+fn irq_interval_us(received: u32) -> u64 {
+    if received >= 2 { 200 } else { 50 }
+}
+
+#[cfg(all(test, feature = "lan-port"))]
+#[test]
+fn irq_poll_returns_to_short_interval_after_burst() {
+    assert_eq!([0, 2, 64, 1].map(irq_interval_us), [50, 200, 200, 50]);
 }
 
 #[cfg(feature = "lan-port")]
@@ -1347,8 +1381,42 @@ fn serve<I: Registers>(
         status(273).store(1, Relaxed);
         status(275).store(u32::from(crate::tso::TSO_IPV6), Relaxed);
     }
+    #[cfg(not(test))]
+    let vectors = if option_env!("R5S_B51_MSIX") == Some("1") {
+        status(288).load(core::sync::atomic::Ordering::Acquire)
+    } else { 0 };
+    #[cfg(not(test))]
+    let mut next_irq_poll = 0;
+    #[cfg(not(test))]
+    let mut rx_since_poll = 0u32;
+    #[cfg(not(test))]
+    if vectors != 0 {
+        dma.registers().write32(BAR + crate::msix::IRQ_SET, vectors).map_err(|_| 171u32)?;
+    }
     let result = (|| loop {
-        let now = ticks() / 24_000;
+        let clock = ticks();
+        let now = clock / 24_000;
+        #[cfg(not(test))]
+        let sample_irq = vectors == 0 || clock >= next_irq_poll;
+        #[cfg(test)]
+        let sample_irq = true;
+        #[cfg(not(test))]
+        if vectors != 0 && sample_irq {
+            // A blocking wait would strand software TX and link checks on a quiet LAN.
+            // Poll descriptors continuously, amortize IRQ acknowledgements under load.
+            next_irq_poll = clock + 24 * irq_interval_us(rx_since_poll);
+            rx_since_poll = 0;
+            let (_, badge) = sel4::cap::Endpoint::from_bits(1).nb_recv(sel4::cap::Reply::from_bits(4));
+            for (id, bits) in [(17, vectors & 0xffff), (18, vectors & !0xffff)] {
+                if badge & (1 << id) != 0 {
+                    let regs = dma.registers();
+                    regs.write32(BAR + crate::msix::IRQ_STATUS, bits).map_err(|_| 171u32)?;
+                    sel4_microkit::Channel::new(id).irq_ack().map_err(|_| 171u32)?;
+                    regs.write32(BAR + crate::msix::IRQ_SET, bits).map_err(|_| 171u32)?;
+                    status(289 + id - 17).fetch_add(1, Relaxed);
+                }
+            }
+        }
         if now >= sample_at {
             phy = dma.registers().read16(BAR + 0x6c).map_err(|_| 171u32)?;
             status(6).store(phy.into(), Relaxed);
@@ -1359,7 +1427,9 @@ fn serve<I: Registers>(
             }
             sample_at = now.saturating_add(10);
         }
-        let irq = dma.registers().read32(BAR + 0x3c).map_err(|_| 171u32)?;
+        let irq = if sample_irq {
+            dma.registers().read32(BAR + 0x3c).map_err(|_| 171u32)?
+        } else { 0 };
         let errors = irq & (0x8000 | 0x10 | 0x08 | 0x02);
         if errors != 0 {
             status(42).fetch_or(errors, Relaxed);
@@ -1759,7 +1829,7 @@ fn serve<I: Registers>(
                                 let published = crate::zc::publish(crate::zc::META_VA, &r).is_ok();
                                 r.len = length as u16;
                                 r.meta = verified;
-                                let queued = published && if let Some(admission) = lan_worker(LAN_PORT, &buffer[..length]) {
+                                let queued = published && if let Some(admission) = lan_worker(LAN_PORT, &buffer[..length], now) {
                                     admission.is_some_and(|pin| zc::route_revision(zc::FAST_WAN_CONTROL, None).is_some_and(|revision| {
                                         r.epoch = revision;
                                         r.flags = ((LAN_PORT + 1) as u16) << zc::LAN_INGRESS_SHIFT;
@@ -1874,7 +1944,7 @@ fn serve<I: Registers>(
                             } else {0};
                             let copy = || queue::push_meta(QUEUE, 0, &frame[..length], verified);
                             #[cfg(feature = "zc")]
-                            let queued = if let Some(admission) = lan_worker(LAN_PORT, &frame[..length]) {
+                            let queued = if let Some(admission) = lan_worker(LAN_PORT, &frame[..length], now) {
                                 match (admission, zc::route_revision(zc::FAST_WAN_CONTROL, None)) {
                                     (Some(pin), Some(revision)) => zc::RefQueue::push_copy(zc::fast_lan_requests(LAN_PORT, pin.worker), || {
                                         let tag = (revision << queue::FORWARD_TAG_SHIFT) | ((LAN_PORT as u32 + 1) << 2);
@@ -1924,6 +1994,8 @@ fn serve<I: Registers>(
                     let drops = ingress.flush();
                     if drops != 0 { status(41).fetch_add(drops, Relaxed); }
                 }
+                #[cfg(not(test))]
+                if vectors != 0 { rx_since_poll = rx_since_poll.saturating_add(stats.frames); }
                 #[cfg(feature = "zc")]
                 notify_workers();
             }

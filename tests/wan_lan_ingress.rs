@@ -112,6 +112,10 @@ fn status_query_through_wan_queues_returns_all_words_and_checksums() {
         queue::SENT.with_borrow_mut(|out|std::mem::take(out))
     };
     let sent = query(500);
+    if option_env!("R5S_LAN_B51_UDP") == Some("0") {
+        assert!(sent.iter().all(|(base, _, _)| *base != queue::DIRECTION));
+        return;
+    }
     assert_eq!(sent.len(), 1);
     let (base, epoch, frame) = &sent[0];
     assert_eq!((*base,*epoch), (queue::DIRECTION, 7));

@@ -14,7 +14,7 @@ build.__globals__['BASE'] = base
 (base / 'logs').mkdir(exist_ok=True, parents=True)
 shutil.copyfile(root / 'out/network-dma-restart/rawio/aarch64-sel4.json', base / 'aarch64-sel4.json')
 sdk = root / 'out/native-net/work/microkit/release/microkit-sdk-2.4.0'
-modules = ['mmio', 'pcie', 'mac', 'dma', 'phy', 'platform', 'provider', 'ring']
+modules = ['mmio', 'msix', 'pcie', 'mac', 'dma', 'phy', 'platform', 'provider', 'ring']
 elf = build('pds/pcie_provider', 'pcie-provider', sdk, extra={
     f'{module}.rs': root / f'drivers/rtl8125/{module}.rs' for module in modules
 })

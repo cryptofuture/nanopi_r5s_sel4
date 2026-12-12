@@ -101,22 +101,11 @@ python3 scripts/build-router-performance h4-benchmark out/perf-ab/h4-benchmark
 
 ---
 
-## GIC ITS / MSI-X spike (not implemented)
+## GIC ITS and MSI-X
 
-B51 MSI-X is blocked: **no GIC ITS** in the native image
-(`docs/r5s-optimization-report.md`). Full-time bounded polling remains.
-
-| Question | Finding |
-|---|---|
-| seL4 platform | `vendor/sel4/src/plat/rk3568` (GICv3 + timer; no ITS driver in tree) |
-| Microkit board | `nanopi_r5s_trace`, `KernelMaxNumNodes=4`, MCS |
-| Realtek needs | ≥19 IRQ vectors for TX multiqueue + ISR v2 |
-| Security-tolerable? | **Yes if** IRQ caps stay in the NIC PD; no extra MMIO into workers |
-| Effort | High: kernel platform + Microkit IRQ bind + driver MSI-X + system file |
-| Gate | Only after Phase A/B shows **poll CPU** is the limiter (PMU / `--scheduler`) |
-
-Do **not** start a full ITS port before the schedule ladder and signal-fastpath
-A/B are measured on the board.
+The [interrupt path](gic-its-msix.md) is available in `h4-msix-debug` and
+`h4-msix`. Verify per-port RX and TX notifications on debug before comparing
+production against the polling baseline with identical cache settings.
 
 ---
 

@@ -309,6 +309,16 @@ def describe(words):
         if words[344] == 0x5a435231:
             report.setdefault("zc", {}).update(cpu_released=words[345],
                 tx_cancelled_on_stop=words[346], cpu_rejected=words[347])
+        for port, index in (("lan1", 348), ("lan2", 350)):
+            if words[index] & (1 << 31):
+                entry = report.setdefault("msix", {})[port] = dict(
+                    enabled=bool(words[index] & (1 << 30)),
+                    rx_notifications=words[index] & 0x3fffffff,
+                    tx_notifications=words[index + 1])
+                if not entry["enabled"] and words[index + 1] & (1 << 31):
+                    stages = {1: "capability", 2: "table layout", 3: "doorbell window",
+                              4: "function mask", 5: "table programming", 6: "interrupt mode", 7: "unmask"}
+                    entry.update(tx_notifications=0, polling_fallback=stages.get(words[index + 1] & 0x7fffffff, "unknown"))
         return report
     if len(words) == 364 and words[25] == 13:
         legacy = list(words[:360])

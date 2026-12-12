@@ -17,7 +17,7 @@ DMA drivers to hand off. Opaque BootROM/DDR/BL31 behavior cannot be proven from
 their public interfaces; validate that trust assumption on hardware before
 claiming stronger isolation. Secondary cores stay firmware-parked.
 
-The kernel uses upstream RK3568 GICv3 and architectural timer support. ITS/MSI-X,
+The standalone LED kernel uses upstream RK3568 GICv3 and architectural timer support. ITS/MSI-X,
 NICs, NAT, DHCP, rules, VMs, a console and watchdogs are deferred. The Rust pattern
 uses bounded busy loops without timer register access; timing is uncalibrated
 and the PD consumes its CPU budget. Syscall/runtime panic diagnostics may use
@@ -36,5 +36,9 @@ capabilities, no extra MMIO into protection domains, and does not change the
 DMA Normal-NC / ownership contract (`patches/router/sel4-rtl8125-normal-nc.patch`).
 Examples: `KernelBenchmarks=track_utilisation` / `R5S_SDK_CONFIG=benchmark`,
 `KernelSignalFastpath` via `scripts/build-trace-sdk --signal-fastpath`. See
-[perf-ab.md](perf-ab.md). A GIC ITS / MSI-X port would be acceptable only with
-IRQ capabilities confined to the existing NIC PD; it is not implemented.
+[perf-ab.md](perf-ab.md).
+
+The [MSI-X router profiles](gic-its-msix.md) add two IRQ capabilities and
+one BAR4 page to each corresponding NIC domain. ITS control registers stay
+kernel-only. The additional PCIe inbound window covers the translator frame
+at most. The kernel patch and trusted PCIe setup need board validation.

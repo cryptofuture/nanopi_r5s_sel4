@@ -1,15 +1,16 @@
-//! RTL8125 MSI-X capability programming (GICv3 ITS doorbell).
-//!
-//! PCI MSI-X (capability ID 0x11) table is programmed with:
-//!   address = GITS_TRANSLATER (0xfd450000 on R5S)
-//!   data    = EventID (LPI = 8192 + EventID)
-//! DeviceID is the PCIe requester ID; the kernel ITS pre-binds RIDs.
+//! RTL8125B interrupt mode 2. The ITS distinguishes ports by requester ID.
 
-use super::pcie::{conventional_capability, EndpointConfig};
+use super::{dma::InboundWindow, mac::Registers, pcie::{self, conventional_capability, ConfigIo, DirectEndpoint, EndpointConfig, ProbeError}};
 
 pub const PCI_CAP_ID_MSIX: u8 = 0x11;
-pub const R5S_ITS_TRANSLATER: u64 = 0xfd45_0000;
-pub const LPI_BASE: u32 = 8192;
+pub const R5S_ITS_TRANSLATER: u64 = 0xfd45_0040;
+pub const TABLE_BAR: u64 = 0x10000;
+const TABLE_BYTES: u32 = 0x4000;
+const FUNCTION_MASK: u32 = 1 << 30;
+const ENABLE: u32 = 1 << 31;
+pub const IRQ_CLEAR: u64 = 0xd00;
+pub const IRQ_STATUS: u64 = 0xd04;
+pub const IRQ_SET: u64 = 0xd0c;
 
 /// MSI-X message control bits (offset +2 of the capability).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,61 +100,150 @@ impl MsixEntry {
     }
 }
 
-/// LPI INTID for an EventID under the R5S ITS mapping.
-pub fn lpi_for_event(event: u32) -> u32 {
-    LPI_BASE + event
-}
-
-/// EventIDs for a LAN port (0 = LAN1, 1 = LAN2): (rx, tx).
-/// MicroKit IRQs: LAN1 8192/8193, LAN2 8194/8195.
-pub fn events_for_port(port: u8) -> (u32, u32) {
-    let base = u32::from(port) * 2;
-    (base, base + 1)
-}
-
-/// Program RX/TX MSI-X vectors for one port and enable MSI-X.
-/// `table` is the MSI-X table offset in config space (from `MsixTableBar`).
-/// BIR is assumed to be the already-mapped BAR the driver owns.
-pub fn bringup_msix<E: EndpointConfig>(
-    io: &mut E, cap: u16, table_offset: u16, port: u8,
-) -> Result<(u32, u32), E::Error> {
-    let (rx_event, tx_event) = events_for_port(port);
-    program_entry(io, table_offset, 0, &MsixEntry::its_event(rx_event))?;
-    program_entry(io, table_offset, 1, &MsixEntry::its_event(tx_event))?;
-    enable_msix(io, cap)?;
-    Ok((lpi_for_event(rx_event), lpi_for_event(tx_event)))
-}
-
-/// Locate MSI-X capability (id 0x11) in conventional config space.
 pub fn find_msix<E: EndpointConfig>(io: &mut E) -> Option<u16> {
-    let mut read = |offset: u16| io.read_dword(offset).ok();
-    conventional_capability(&mut read, PCI_CAP_ID_MSIX)
+    conventional_capability(|offset| io.read_dword(offset).ok(), PCI_CAP_ID_MSIX)
+        .filter(|&cap| cap <= 0xf4)
 }
 
-/// Program one MSI-X entry (masked until the queue is armed).
-pub fn program_entry<E: EndpointConfig>(
-    io: &mut E, table_base: u16, index: u16, entry: &MsixEntry,
-) -> Result<(), E::Error> {
-    let words = entry.encode();
-    let base = table_base.wrapping_add(index.wrapping_mul(16));
-    for (i, word) in words.iter().enumerate() {
-        io.write_dword(base.wrapping_add(i as u16 * 4), *word)?;
+pub fn vector_mask(rx: usize, tx: usize) -> Option<u32> {
+    if !matches!(rx, 1 | 2 | 4) || !matches!(tx, 1 | 2) { return None; }
+    Some(((1 << rx) - 1) | (1 << 16) | if tx == 2 { 1 << 18 } else { 0 })
+}
+
+fn table_offset(control: u32, table: u32, pba: u32) -> Option<u64> {
+    let count = MsixControl::decode(control).table_size;
+    let table = MsixTableBar::decode(table);
+    let pba = MsixTableBar::decode(pba);
+    if count != 32 || table.bir != 4 || pba.bir != 4
+        || table.offset > 4096 - 512 || pba.offset > TABLE_BYTES - 8
+        || (pba.offset < table.offset + 512 && table.offset < pba.offset + 8) {
+        return None;
+    }
+    Some(u64::from(table.offset))
+}
+
+fn program_table<I: ConfigIo>(io: &mut I, base: u64, vectors: u32) -> Result<(), ProbeError<I::Error>> {
+    for index in 0..32 {
+        let entry = base + index * 16;
+        let selected = vectors & (1 << index) != 0;
+        let mut words = MsixEntry::its_event(u32::from(index >= 16)).encode();
+        if selected { words[3] = 0; }
+        io.write32(entry + 12, 1).map_err(ProbeError::Io)?;
+        if selected {
+            for (i, word) in words.iter().enumerate() {
+                io.write32(entry + i as u64 * 4, *word).map_err(ProbeError::Io)?;
+            }
+        }
+        for (i, word) in words.iter().enumerate() {
+            if (selected || i == 3) && io.read32(entry + i as u64 * 4).map_err(ProbeError::Io)? != *word {
+                return Err(ProbeError::InvalidLayout);
+            }
+        }
     }
     Ok(())
 }
 
-/// Enable MSI-X in the capability (clears function mask, sets enable).
-pub fn enable_msix<E: EndpointConfig>(io: &mut E, cap: u16) -> Result<(), E::Error> {
-    let control = io.read_dword(cap)?;
-    let mut msix = MsixControl::decode(control);
-    msix.enable = true;
-    msix.function_mask = false;
-    io.write_dword(cap, (control & 0xffff) | msix.encode())
+fn set_mode<I: Registers>(io: &mut I, bar: u64, enable: bool) -> Result<(), ProbeError<I::Error>> {
+    let current = io.read8(bar + 0x34).map_err(ProbeError::Io)?;
+    let mode = (current & !1) | u8::from(enable);
+    if mode == current { return Ok(()); }
+    // INT_CFG0 is configured inside the RTL8125B Cfg9346 write window.
+    io.write8(bar + 0x50, 0xc0).map_err(ProbeError::Io)?;
+    let written = io.write8(bar + 0x34, mode);
+    io.write8(bar + 0x50, 0).map_err(ProbeError::Io)?;
+    written.map_err(ProbeError::Io)?;
+    if io.read8(bar + 0x50).map_err(ProbeError::Io)? & 0xc0 != 0
+        || io.read8(bar + 0x34).map_err(ProbeError::Io)? & 1 != mode & 1 {
+        return Err(ProbeError::InvalidLayout);
+    }
+    Ok(())
 }
 
-/// Parse MSI-X control + table BAR from the capability block.
-pub fn parse_msix_block(control: u32, table: u32) -> (MsixControl, MsixTableBar) {
-    (MsixControl::decode(control), MsixTableBar::decode(table))
+fn write_table<I: ConfigIo>(io: &mut I, dbi: u64, table: u64, offset: u64, vectors: u32)
+    -> Result<(), ProbeError<I::Error>>
+{
+    // Borrow the idle CFG window for one aligned translation. BAR2 stays live in region 0.
+    let atu = dbi + 0x300200;
+    let result = pcie::map_outbound(io, atu, table, table, 0x10000)
+        .and_then(|()| program_table(io, table + offset, vectors));
+    pcie::set_enabled(io, atu + 4, false)?;
+    result
+}
+
+pub fn prepare<I: Registers>(ep: &mut DirectEndpoint<'_, I>, bar: u64, rx: usize, tx: usize)
+    -> Result<(u32, u32), ProbeError<I::Error>>
+{
+    let Some(cap) = find_msix(ep) else { return Ok((0, 1)); };
+    let ctrl = ep.read_dword(cap)?;
+    if ep.read_dword(4)? & 7 != 2 || ctrl & ENABLE != 0 {
+        return Err(ProbeError::InvalidLayout);
+    }
+    if let Some(msi) = conventional_capability(|off| ep.read_dword(off).ok(), 5) {
+        if ep.read_dword(msi)? & (1 << 16) != 0 { return Err(ProbeError::InvalidLayout); }
+    }
+    let Some(offset) = table_offset(ctrl, ep.read_dword(cap + 4)?, ep.read_dword(cap + 8)?) else {
+        return Ok((0, 2));
+    };
+    let vectors = vector_mask(rx, tx).ok_or(ProbeError::InvalidLayout)?;
+    let table = bar + TABLE_BAR;
+    let low = ep.read_dword(0x20)?;
+    if low & !15 != table as u32 || !matches!(low & 7, 0 | 4) || (low & 6 == 4 && ep.read_dword(0x24)? != 0) {
+        return Err(ProbeError::InvalidLayout);
+    }
+    let region = ep.dbi + 0x300304;
+    if ep.io.read32(region).map_err(ProbeError::Io)? & ENABLE != 0 {
+        return Err(ProbeError::InvalidLayout);
+    }
+    let mut stage = 3;
+    let setup = (|| {
+        let page = R5S_ITS_TRANSLATER & !0xfff;
+        let window = InboundWindow { physical: page, bus: page, size: 4096 };
+        match pcie::map_inbound_region(ep.io, ep.dbi, &window, 1) {
+            Err(ProbeError::InboundAlignment) => {
+                pcie::map_inbound_region(ep.io, ep.dbi, &InboundWindow { size: 65536, ..window }, 1)?;
+            }
+            result => { result?; }
+        }
+        stage = 4;
+        ep.write_dword(cap, ctrl | FUNCTION_MASK | ENABLE)?;
+        if ep.read_dword(cap)? != ctrl | FUNCTION_MASK | ENABLE { return Err(ProbeError::InvalidLayout); }
+        stage = 5;
+        write_table(ep.io, ep.dbi, table, offset, vectors)?;
+        stage = 6;
+        set_mode(ep.io, bar, true)?;
+        ep.io.write32(bar + IRQ_CLEAR, u32::MAX).map_err(ProbeError::Io)?;
+        ep.io.write32(bar + IRQ_STATUS, u32::MAX).map_err(ProbeError::Io)?;
+        stage = 7;
+        ep.write_dword(cap, (ctrl | ENABLE) & !FUNCTION_MASK)?;
+        if ep.read_dword(cap)? != (ctrl | ENABLE) & !FUNCTION_MASK { return Err(ProbeError::InvalidLayout); }
+        Ok(())
+    })();
+    match setup {
+        Ok(()) => Ok((vectors, 0)),
+        Err(error) => {
+            disable(ep, bar, cap)?;
+            if matches!(error, ProbeError::Io(_)) { return Err(error); }
+            if ep.read_dword(4)? & 7 != 2 || ep.io.read32(bar + 0x38).map_err(ProbeError::Io)? != 0
+                || ep.io.read8(bar + 0x50).map_err(ProbeError::Io)? & 0xc0 != 0 {
+                return Err(ProbeError::InvalidLayout);
+            }
+            Ok((0, stage))
+        }
+    }
+}
+
+fn disable<I: Registers>(ep: &mut DirectEndpoint<'_, I>, bar: u64, cap: u16) -> Result<(), ProbeError<I::Error>> {
+    ep.io.write32(bar + IRQ_CLEAR, u32::MAX).map_err(ProbeError::Io)?;
+    let ctrl = ep.read_dword(cap)?;
+    ep.write_dword(cap, (ctrl | FUNCTION_MASK) & !ENABLE)?;
+    if ep.read_dword(cap)? & ENABLE != 0 { return Err(ProbeError::InvalidLayout); }
+    set_mode(ep.io, bar, false)?;
+    pcie::set_enabled(ep.io, ep.dbi + 0x300304, false)
+}
+
+pub fn stop<I: Registers>(ep: &mut DirectEndpoint<'_, I>, bar: u64) -> Result<(), ProbeError<I::Error>> {
+    let cap = find_msix(ep).ok_or(ProbeError::InvalidLayout)?;
+    disable(ep, bar, cap)
 }
 
 #[cfg(test)]
@@ -161,14 +251,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aligned_windows_and_locked_mac_start_or_roll_back_before_bus_master() {
+        extern crate std;
+        use std::collections::BTreeMap;
+        const DBI: u64 = 0x3c0000000;
+        const CFG: u64 = 0xf4000000;
+        const BAR: u64 = 0xf4200000;
+        const TABLE: u64 = BAR + TABLE_BAR;
+        const ATU: u64 = DBI + 0x300000;
+        struct Model {
+            regs: BTreeMap<u64, u32>,
+            fail: u32,
+        }
+        impl ConfigIo for Model {
+            type Error = ();
+            fn read32(&mut self, addr: u64) -> Result<u32, ()> {
+                if addr == DBI + 0x900 { return Ok(u32::MAX); }
+                if addr == TABLE && self.fail == 5 { return Ok(0); }
+                Ok(*self.regs.get(&addr).unwrap_or(&0))
+            }
+            fn write32(&mut self, addr: u64, mut value: u32) -> Result<(), ()> {
+                if addr == ATU + 0x10 || addr == ATU + 0x210 || addr == ATU + 0x310 {
+                    value |= 0xffff;
+                }
+                if (TABLE..TABLE+512).contains(&addr) {
+                    assert_eq!(self.regs[&(ATU + 0x204)], ENABLE);
+                    assert_eq!(self.regs[&(ATU + 0x208)], TABLE as u32);
+                    assert_eq!(self.regs[&(ATU + 0x210)], TABLE as u32 + 0xffff);
+                    assert_eq!(self.regs[&(CFG + 0xb0)] & (ENABLE | FUNCTION_MASK), ENABLE | FUNCTION_MASK);
+                }
+                if addr == ATU + 0x304 && self.fail == 3 && value != 0 { return Ok(()); }
+                if addr == CFG + 0xb0 && self.fail == 7 && value & FUNCTION_MASK == 0 { return Ok(()); }
+                assert_ne!(addr, CFG + 4);
+                self.regs.insert(addr, value);
+                Ok(())
+            }
+            fn delay_us(&mut self, _: u32) {}
+        }
+        impl Registers for Model {
+            fn read8(&mut self, addr: u64) -> Result<u8, ()> { Ok(self.read32(addr)? as u8) }
+            fn write8(&mut self, addr: u64, value: u8) -> Result<(), ()> {
+                if addr == BAR + 0x34 {
+                    assert_eq!(self.regs[&(BAR + 0x50)], 0xc0);
+                    if self.fail == 6 { return Ok(()); }
+                }
+                self.write32(addr, value.into())
+            }
+            fn read16(&mut self, _: u64) -> Result<u16, ()> { unreachable!() }
+            fn write16(&mut self, _: u64, _: u16) -> Result<(), ()> { unreachable!() }
+        }
+        for fail in [0, 3, 5, 6, 7] {
+            let mut io = Model { fail, regs: BTreeMap::from([
+                (CFG + 4, 2), (CFG + 0x34, 0xb0), (CFG + 0xb0, 0x001f0011),
+                (CFG + 0xb4, 4), (CFG + 0xb8, 0x804), (CFG + 0x20, TABLE as u32 | 4),
+            ]) };
+            assert_eq!(pcie::map_memory(&mut io, DBI, BAR, BAR, 0x14000), Err(ProbeError::InvalidLayout));
+            pcie::map_memory(&mut io, DBI, BAR, BAR, 0x10000).unwrap();
+            let mut ep = DirectEndpoint { io: &mut io, dbi: DBI, config_aperture: (CFG, 0x100000), buses: (0, 15) };
+            let result = prepare(&mut ep, BAR, 1, 2).unwrap();
+            if fail == 0 {
+                assert_eq!(result, (0x50001, 0));
+                assert_eq!(ep.io.read8(BAR + 0x34), Ok(1));
+                assert_eq!(ep.io.read8(BAR + 0x50), Ok(0));
+                stop(&mut ep, BAR).unwrap();
+            } else {
+                assert_eq!(result, (0, fail));
+            }
+            assert_eq!(io.read8(BAR + 0x34), Ok(0));
+            assert_eq!(io.read8(BAR + 0x50), Ok(0));
+            assert_eq!(io.regs[&(CFG + 0xb0)] & ENABLE, 0);
+            assert_eq!(io.regs[&(ATU + 0x304)], 0);
+            assert_eq!(io.regs[&(ATU + 0x204)], 0);
+            assert_eq!(io.regs[&(ATU + 4)], ENABLE);
+            assert_eq!(io.regs[&(ATU + 0x10)], BAR as u32 + 0xffff);
+        }
+    }
+
+    #[test]
+    fn rejects_unmapped_or_overlapping_structures() {
+        let control = 31 << 16;
+        assert_eq!(table_offset(control, 4, 0x804), Some(0));
+        for (ctrl, table, pba) in [(0, 4, 0x804), (control, 2, 0x804), (control, 4, 0x802),
+            (control, 4, 0x104), (control, 0xe0c, 4), (control, 4, 0x4004)] {
+            assert_eq!(table_offset(ctrl, table, pba), None);
+        }
+        assert_eq!(vector_mask(3, 1), None);
+        assert_eq!(vector_mask(1, 1), Some(0x10001));
+    }
+
+    #[test]
+    fn writes_only_selected_vectors_under_mask_and_checks_readback() {
+        const BASE: u64 = 0xf4210000;
+        struct Table([u32; 128], bool);
+        impl ConfigIo for Table {
+            type Error = ();
+            fn read32(&mut self, addr: u64) -> Result<u32, ()> {
+                Ok(self.0[((addr - BASE) / 4) as usize] ^ u32::from(self.1))
+            }
+            fn write32(&mut self, addr: u64, value: u32) -> Result<(), ()> {
+                let i = ((addr - BASE) / 4) as usize;
+                if i % 4 != 3 { assert_eq!(self.0[i | 3], 1); }
+                self.0[i] = value;
+                Ok(())
+            }
+            fn delay_us(&mut self, _: u32) {}
+        }
+        let mut table = Table([0; 128], false);
+        let vectors = vector_mask(4, 2).unwrap();
+        program_table(&mut table, BASE, vectors).unwrap();
+        for (index, words) in table.0.chunks_exact(4).enumerate() {
+            match index {
+                0..=3 => assert_eq!(words, [0xfd450040, 0, 0, 0]),
+                16 | 18 => assert_eq!(words, [0xfd450040, 0, 1, 0]),
+                _ => assert_eq!(words, [0, 0, 0, 1]),
+            }
+        }
+        table.1 = true;
+        assert_eq!(program_table(&mut table, BASE, vectors), Err(ProbeError::InvalidLayout));
+    }
+
+    #[test]
     fn encodes_its_doorbell_entry() {
         let e = MsixEntry::its_event(3);
-        assert_eq!(e.address, 0xfd45_0000);
+        assert_eq!(e.address, 0xfd45_0040);
         assert_eq!(e.data, 3);
         assert_eq!(e.masked, true);
         let w = e.encode();
         assert_eq!(MsixEntry::decode(w), e);
-        assert_eq!(lpi_for_event(3), 8195);
+
     }
 
     #[test]

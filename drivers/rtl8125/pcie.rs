@@ -732,11 +732,17 @@ impl<I: ConfigIo> EndpointConfig for DirectEndpoint<'_, I> {
 pub fn map_memory<I: ConfigIo>(
     io: &mut I, dbi: u64, cpu: u64, bus: u64, size: u64,
 ) -> Result<(), ProbeError<I::Error>> {
+    let atu = dbi.checked_add(0x300000).ok_or(ProbeError::InvalidLayout)?;
+    map_outbound(io, atu, cpu, bus, size)
+}
+
+pub(crate) fn map_outbound<I: ConfigIo>(
+    io: &mut I, atu: u64, cpu: u64, bus: u64, size: u64,
+) -> Result<(), ProbeError<I::Error>> {
     if size < 4096 || (cpu | bus | size) & 4095 != 0 || bus.checked_add(size - 1).is_none() {
         return Err(ProbeError::InvalidLayout);
     }
     let limit = cpu.checked_add(size - 1).ok_or(ProbeError::InvalidLayout)?;
-    let atu = dbi.checked_add(0x300000).ok_or(ProbeError::InvalidLayout)?;
     atu.checked_add(0x20).ok_or(ProbeError::InvalidLayout)?;
     set_enabled(io, atu + 4, false)?;
     for (offset, value) in [
@@ -761,6 +767,13 @@ pub fn map_memory<I: ConfigIo>(
 pub fn map_inbound<I: ConfigIo>(
     io: &mut I, dbi: u64, window: &crate::dma::InboundWindow,
 ) -> Result<u32, ProbeError<I::Error>> {
+    map_inbound_region(io, dbi, window, 0)
+}
+
+pub(crate) fn map_inbound_region<I: ConfigIo>(
+    io: &mut I, dbi: u64, window: &crate::dma::InboundWindow, index: u8,
+) -> Result<u32, ProbeError<I::Error>> {
+    if index > 1 { return Err(ProbeError::InvalidLayout); }
     let size = window.size;
     io.inbound_step(1, 1, dbi, 0x1000, size as u32);
     if size < 4096 || (window.physical | window.bus | size) & 4095 != 0 {
@@ -771,7 +784,7 @@ pub fn map_inbound<I: ConfigIo>(
     window.physical.checked_add(size - 1)
         .filter(|&end| end <= u64::from(u32::MAX)).ok_or(ProbeError::InvalidLayout)?;
     let viewport = dbi.checked_add(0x900).ok_or(ProbeError::InvalidLayout)?;
-    let region = dbi.checked_add(0x300100).ok_or(ProbeError::InvalidLayout)?;
+    let region = dbi.checked_add(0x300100 + 0x200 * u64::from(index)).ok_or(ProbeError::InvalidLayout)?;
     region.checked_add(0x20).ok_or(ProbeError::InvalidLayout)?;
     macro_rules! read {
         ($op:expr, $addr:expr, $expected:expr) => {{
@@ -938,7 +951,7 @@ fn inbound_matches_pci_address_and_targets_cpu_pool() {
         fn write32(&mut self, address: u64, value: u32) -> Result<(), ()> {
             if self.stuck_enable && address & 0xfff == 0x104 && value != 0 { return Ok(()); }
             if !(self.reject_target && address & 0xfff == 0x114) {
-                self.regs.insert(address, if address & 0xfff == 0x110 { (value | self.limit_mask) & !self.limit_read_zero } else { value });
+                self.regs.insert(address, if matches!(address & 0xfff, 0x110 | 0x310) { (value | self.limit_mask) & !self.limit_read_zero } else { value });
             }
             Ok(())
         }
@@ -961,6 +974,13 @@ fn inbound_matches_pci_address_and_targets_cpu_pool() {
     let mut rk3568 = Model { limit_mask: 0xfff0, limit_read_zero: 0xf, ..Model::default() };
     assert_eq!(map_inbound(&mut rk3568, dbi, &window), Ok(0x800ffff0));
     assert_eq!(rk3568.regs[&(dbi + 0x300110)], 0x800ffff0);
+    let mut doorbell = crate::dma::InboundWindow { physical: 0xfd450000, bus: 0xfd450000, size: 4096 };
+    assert_eq!(map_inbound_region(&mut rk3568, dbi, &doorbell, 1), Err(ProbeError::InboundAlignment));
+    doorbell.size = 65536;
+    assert_eq!(map_inbound_region(&mut rk3568, dbi, &doorbell, 1), Ok(0xfd45fff0));
+    assert_eq!(rk3568.regs[&(dbi + 0x300314)], 0xfd450000);
+    assert_eq!(rk3568.regs[&(dbi + 0x300114)], 0x24200000);
+    assert_eq!(rk3568.regs[&(dbi + 0x300104)], 1 << 31);
     assert!(!rk3568.regs.contains_key(&(dbi + 0x300010)));
     let mut stuck = Model { stuck_enable: true, ..Model::default() };
     assert_eq!(map_inbound(&mut stuck, dbi, &window), Err(ProbeError::WindowTimeout));

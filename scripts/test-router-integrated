@@ -11,6 +11,9 @@ cargo test --offline --manifest-path router-core/Cargo.toml > "$output/core-test
 cargo test --offline --release --manifest-path router-core/Cargo.toml --features integrated-lan -- --nocapture > "$output/ethernet-tests.log" 2>&1
 rustc --edition 2021 --test drivers/rtl8125/lib.rs -o "$work/pcie"
 "$work/pcie" > "$output/pcie-tests.log"
+sed '/^#include/d' patches/router/gic_v3_its.c > "$work/gic_v3_its.c"
+cc -std=c11 -Wall -Werror -I"$work" tests/gic_its_test.c -o "$work/its"
+"$work/its"
 rustc --edition 2024 --test pds/gmac_dma_corrected/src/zc.rs -o "$work/zc"
 # These suites share one simulated protection domain's pending counters.
 "$work/zc" --test-threads=1 > "$output/zc-tests.log"

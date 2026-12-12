@@ -222,7 +222,7 @@ impl Device for Net {
    #[cfg(feature="lan-status")]
    if self.fallback_arp(&data[..length]) { continue; }
    #[cfg(feature="b51-udp")]
-   {
+   if option_env!("R5S_LAN_B51_UDP") != Some("0") {
     let now = time.total_millis() as u64;
     let (address, mask) = (self.active, self.bound_mask);
     #[cfg(feature="lan-status")]

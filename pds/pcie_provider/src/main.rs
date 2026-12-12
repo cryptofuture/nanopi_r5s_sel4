@@ -16,6 +16,7 @@ mod tso_testgen;
 mod dma;
 mod mac;
 mod mmio;
+mod msix;
 mod pcie;
 mod phy;
 mod platform;
@@ -183,7 +184,11 @@ fn prepare_lan<F: FnMut(u32)>(mut host: R5sPcie<DeviceIo<'_, F>>) -> Result<(), 
     use pcie::ConfigIo;
     #[cfg(feature = "supervised")]
     phase(2);
-    host.detect(b51::PORT).map_err(error_code)?;
+    match host.detect(b51::PORT) {
+        // A timed-out link has already been isolated with PERST asserted.
+        Err(BringupError::Link(pcie::LinkError::Timeout)) => host.detect(b51::PORT).map_err(error_code)?,
+        result => result.map_err(error_code)?,
+    }
     progress(1);
     let revision = host.revision(b51::PORT).map_err(error_code)?;
     status(4).store(revision.into(), Ordering::Release);

@@ -21,6 +21,8 @@ struct Worker {
     next_residency: u64,
     next_occupancy: u64,
     #[cfg(feature = "zc")]
+    last_upload: u32,
+    #[cfg(feature = "zc")]
     next_input: usize,
     #[cfg(feature = "zc")]
     steering_cursor: usize,
@@ -809,6 +811,8 @@ fn init() -> impl Handler {
         #[cfg(feature = "zc")]
         diagnostics:[0;forward_shared::WORKER_DIAG_WORDS],
         #[cfg(feature = "zc")]
+        last_upload: 0,
+        #[cfg(feature = "zc")]
         next_input:0,
         #[cfg(feature = "zc")]
         pending_wan_lanes: 0,
@@ -857,7 +861,7 @@ impl Handler for Worker {
             // deep route drains quickly while several runnable routes share
             // the pass fairly.
             let quantum = if pending.iter().filter(|&&depth| depth != 0).count() > 1 { 8 } else { 32 };
-            for _ in 0..zc::RQ_COUNT.div_ceil(quantum) {
+            for _ in 0..pending.iter().copied().max().unwrap_or(0).div_ceil(quantum) {
                 let mut progress = false;
                 for step in 0..routes.len() {
                     let index = (self.next_input + step) % routes.len();
@@ -932,6 +936,13 @@ impl Handler for Worker {
             word(0).fetch_add(1,Release);
         }
         if now >= self.next_occupancy {
+            #[cfg(feature = "zc")]
+            if zc::lan_fast_path() {
+                let count = self.diagnostics[0];
+                let elapsed = now.saturating_sub(self.next_occupancy.saturating_sub(10));
+                zc::publish_upload_rate(ID, now, elapsed, count.wrapping_sub(self.last_upload));
+                self.last_upload = count;
+            }
             self.next_occupancy=now.saturating_add(10);
             let (_,active,retired) = self.router.slot_usage(now);
             counter(ID,2).store(active|(retired<<10),Relaxed);

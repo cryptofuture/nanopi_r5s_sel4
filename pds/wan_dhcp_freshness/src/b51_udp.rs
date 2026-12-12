@@ -66,6 +66,17 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
             *out=counter.load(core::sync::atomic::Ordering::Relaxed);
         }
         words[25]=14;
+        #[cfg(any(feature = "lan-b51-udp", feature = "shared-wan"))]
+        if option_env!("R5S_B51_MSIX") == Some("1") {
+            for port in 0..2 {
+                let base = (0x41000000 + port * 0x100000) as *const core::sync::atomic::AtomicU32;
+                let read = |i| unsafe { &*base.add(i) }.load(core::sync::atomic::Ordering::Acquire);
+                words[348 + port * 2] = (1 << 31) | (u32::from(read(288) != 0) << 30)
+                    | read(289).min(0x3fff_ffff);
+                let fallback = read(291);
+                words[349 + port * 2] = if fallback == 0 { read(290) } else { (1 << 31) | fallback };
+            }
+        }
         words[344] = 0x5a435231;
         for (i, out) in words[345..348].iter_mut().enumerate() {
             *out = crate::zc::counter(crate::zc::META_VA, crate::zc::C_CPU_RELEASE + i)

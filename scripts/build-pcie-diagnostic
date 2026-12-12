@@ -28,7 +28,7 @@ build.__globals__['BASE'] = base
 os.environ['CARGO_TARGET_AARCH64_SEL4_RUSTFLAGS'] = f'--remap-path-prefix={base}=/r5s-pcie-diagnostic'
 shutil.copyfile(root / 'out/native-net/aarch64-sel4.json', base / 'aarch64-sel4.json')
 
-modules = ('mmio', 'pcie', 'mac', 'dma', 'phy', 'platform', 'provider', 'ring')
+modules = ('mmio', 'msix', 'pcie', 'mac', 'dma', 'phy', 'platform', 'provider', 'ring')
 for directory, elf, extra in [
     ('pcie_provider', 'provider', {f'{m}.rs': root / f'drivers/rtl8125/{m}.rs' for m in modules}),
     ('pcie_diagnostic', 'heartbeat', {f'{m}.rs': root / f'pds/network_supervisor/src/{m}.rs'
