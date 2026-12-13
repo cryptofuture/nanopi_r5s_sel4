@@ -323,7 +323,13 @@ def describe(words):
     if len(words) == 364 and words[25] == 13:
         legacy = list(words[:360])
         legacy[25] = 12
+        # Schema 13 uses the ARMCLK and descriptor slots for byte and cache counters.
+        legacy[328:332] = [0] * 4
         report = describe(legacy)
+        report["wan"].pop("tx_channel_retired_descriptors", None)
+        report["wan"].pop("rx_channel_retired_descriptors", None)
+        if report["lan2"] is not None:
+            report["lan2"].pop("tx_queue_retired_descriptors", None)
         report["version"] = 13
         report["words"] = [f"{v:08x}" for v in words]
         for port, count in zip(("wan", "lan1", "lan2"), words[360:363]):

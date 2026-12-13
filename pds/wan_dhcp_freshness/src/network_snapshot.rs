@@ -144,10 +144,11 @@ pub fn read(port_mask: u32, logical: bool) -> Option<[u32; WORDS]> {
         }
     }
     #[cfg(feature = "sched-stats")]
+    for (out, index) in words[304..328].iter_mut().zip(84..108) {
+        *out = read(0x41200000, index);
+    }
+    #[cfg(any(feature = "sched-stats", feature = "lan-tx-stats"))]
     {
-        for (out, index) in words[304..328].iter_mut().zip(84..108) {
-            *out = read(0x41200000, index);
-        }
         for (out, index) in words[328..333].iter_mut().zip(182..187) {
             *out = read(0x40002000, index);
         }

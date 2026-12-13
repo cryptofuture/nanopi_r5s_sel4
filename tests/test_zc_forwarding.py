@@ -151,10 +151,6 @@ class ZcLayout(unittest.TestCase):
         # No AfterRx pair API left in the tree (unintegrated experiment).
         self.assertNotIn("maintain_payload_after_rx_pair", source)
         self.assertNotIn("AFTER_RX_SPAN", source)
-        # Cache ticks must stay inside the 64-slot counter array.
-        self.assertNotIn("C_CACHE_CYCLES", source)
-        self.assertIn("C_CACHE_TICKS_LO: usize = 52", source)
-        self.assertIn("C_CACHE_TICKS_HI: usize = 53", source)
 
     def test_compact_status_schema_is_mtu_safe(self):
         source = (ROOT / "pds/wan_dhcp_freshness/src/b51_udp.rs").read_text()

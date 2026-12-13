@@ -35,6 +35,8 @@ class WanStatusClient(unittest.TestCase):
                 result = capture("192.0.2.1", 2)
                 self.assertEqual([c.kwargs["workers"] for c in env["fetch"].call_args_list],
                                  [False, True, False, True])
+                self.assertEqual([c.kwargs["channels"] for c in env["fetch"].call_args_list],
+                                 [False, False, True, False])
         self.assertEqual(result[0]["lan1"], {"rx_bytes": 2048})
         self.assertEqual(result[0]["wan"], {"worker_tx": {"ring_stalls": 5}})
         self.assertEqual(result[1]["workers"], workers["worker_datapath"])
@@ -387,6 +389,26 @@ class WanStatusClient(unittest.TestCase):
         self.assertEqual(trace["wan_gmac_queue"]["last"], dict(id=50000, sequence=3, result="accepted"))
         self.assertIsNone(trace["wan_relay_rx"]["last"])
 
+    def test_clock_and_descriptor_words_are_distinct_from_cache_data(self):
+        words = [0] * 360
+        words[7], words[25], words[26] = 6, 12, 3
+        words[328:332] = [816_000_000] * 4
+        words[334] = 25 << 8
+        words[351:358] = [2, 21, 22, 97, 0, 120, 0]
+        report = client["describe"](words)
+        self.assertEqual(report["platform_clocks"]["armclk_hz"], [816_000_000] * 4)
+        self.assertEqual(report["wan"]["tx_channel_retired_descriptors"], [97])
+        self.assertEqual(report["wan"]["rx_channel_retired_descriptors"], [120])
+        self.assertEqual(report["lan2"]["tx_queue_retired_descriptors"], [21, 22])
+        words.extend([0] * 4)
+        words[25] = 13
+        report = client["describe"](words)
+        self.assertEqual(report["platform_clocks"]["armclk_hz"], [None] * 4)
+        self.assertNotIn("tx_channel_retired_descriptors", report["wan"])
+        self.assertNotIn("rx_channel_retired_descriptors", report["wan"])
+        self.assertNotIn("tx_queue_retired_descriptors", report["lan2"])
+        self.assertEqual(report["zc"]["cache_ops"]["before_rx"], 97)
+
     def test_compact_cache_block_fits_mtu_without_saturation(self):
         """Schema 13 (364 words) is the MTU cap; cache counters are full-width."""
         words = [0] * 364
@@ -420,7 +442,7 @@ class WanStatusClient(unittest.TestCase):
             {"state": "live", "zc": {"forwarded_upload_bytes": 1_250_000, "forwarded_download_bytes": 2_500_000,
                                      "cache_ops": {"after_rx": 3}},
              "lan1": {"rx_packets": 100, "tx_completed": 200}, "lan2": None,
-             "wan": {"rx_packets": 50, "rx_bytes": 0}},
+             "wan": {"rx_packets": 50, "tx_packets": 89, "rx_bytes": 0}},
         ]
         # Advance the wall clock 1s per call so sample-to-sample dt is stable.
         times = iter([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0,
@@ -435,7 +457,7 @@ class WanStatusClient(unittest.TestCase):
         self.assertIn("download_mbps", result[1])
         self.assertGreater(result[1]["upload_mbps"], 0)
         self.assertGreater(result[1]["download_mbps"], 0)
-        self.assertEqual(result[1]["upload_pps"], 150.0 / max(result[1]["interval_s"], 1e-6))
+        self.assertEqual(result[1]["upload_pps"], 89.0 / max(result[1]["interval_s"], 1e-6))
         self.assertEqual(result[1]["upload_bytes"], 1_250_000)
         self.assertEqual(result[1]["download_bytes"], 2_500_000)
         self.assertEqual(result[1]["cache_ops"], {"after_rx": 3})

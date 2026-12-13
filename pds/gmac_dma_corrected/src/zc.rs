@@ -20,7 +20,7 @@
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Payload capacity of one pool buffer. Holds a 1514-byte frame plus slack.
 pub const BUFFER: usize = 2048;
@@ -323,7 +323,12 @@ static PENDING: [AtomicU32; PENDING_SLOTS] = [const { AtomicU32::new(0) }; PENDI
 /// Architectural timer ticks (`cntvct_el0`) spent in cache maintenance.
 /// PD-private until [`flush_counts`]; never a shared atomic on the packet path.
 static CACHE_TICKS: AtomicU64 = AtomicU64::new(0);
-static CACHE_TICKS_DIRTY: AtomicBool = AtomicBool::new(false);
+const CACHE_TICKS_OFFSET: usize = META_BYTES - 128;
+const _: () = assert!(TOKEN_RETIRED + TOKEN_BYTES <= CACHE_TICKS_OFFSET);
+
+pub fn cache_ticks(meta: usize) -> u64 {
+    shared_total(meta, CACHE_TICKS_OFFSET).load(Ordering::Relaxed)
+}
 
 /// Count a dataplane event into this PD's accumulator. Counters saturate
 /// instead of wrapping; publish with [`flush_counts`].
@@ -357,26 +362,10 @@ pub fn flush_counts(meta: usize) {
             add(counter(meta, index), n);
         }
     }
-    // Cache-maintenance timer ticks are a 64-bit architectural-timer total.
-    // Publish as two 32-bit halves so the diagnostic stays within the
-    // 64-slot counter array (index 64+ would alias TOKEN_ARMED).
-    if CACHE_TICKS_DIRTY.swap(false, Ordering::Relaxed) {
-        let ticks = CACHE_TICKS.load(Ordering::Relaxed);
-        // Low half wraps into the high half; saturate the pair instead of
-        // dropping the overflow.
-        let lo = counter(meta, C_CACHE_TICKS_LO);
-        let hi = counter(meta, C_CACHE_TICKS_HI);
-        let mut carry = 0u32;
-        let _ = lo.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let sum = u64::from(v) + (ticks & 0xffff_ffff);
-            carry = if sum > u64::from(u32::MAX) { 1 } else { 0 };
-            Some(sum as u32)
-        });
-        let high_add = (ticks >> 32) as u32 + carry;
-        if high_add != 0 {
-            let _ = hi.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                (v != u32::MAX).then(|| v.saturating_add(high_add))
-            });
+    if CACHE_TIMING || cfg!(test) {
+        let ticks = CACHE_TICKS.swap(0, Ordering::Relaxed);
+        if ticks != 0 {
+            shared_total(meta, CACHE_TICKS_OFFSET).fetch_add(ticks, Ordering::Relaxed);
         }
     }
     flush_forward_bytes(meta);
@@ -564,7 +553,6 @@ pub fn complete(meta: usize, r: &Ref) -> Result<(), ()> {
         release_free(meta, handle_id(r.handle));
         count(meta, C_TX_COMPLETED);
         count(meta, C_FORWARDED);
-        note_forward_bytes(r.flags, r.len);
     }
     result.map(|_| ())
 }
@@ -576,14 +564,12 @@ const FWD_BYTES_DOWNLOAD: usize = META_BYTES - 24;
 static FWD_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static FWD_DOWNLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Record forwarded payload bytes. `flags` selects the direction
-/// ([`FLAG_WAN`] = LAN→WAN upload, otherwise WAN→LAN download).
-pub fn note_forward_bytes(flags: u16, len: u16) {
-    if len == 0 { return; }
-    if flags & FLAG_WAN != 0 {
-        FWD_UPLOAD_BYTES.fetch_add(u64::from(len), Ordering::Relaxed);
+// GMAC completion reconstructs the handle without the original frame length.
+pub fn note_forward_bytes(upload: bool, len: usize) {
+    if upload {
+        FWD_UPLOAD_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     } else {
-        FWD_DOWNLOAD_BYTES.fetch_add(u64::from(len), Ordering::Relaxed);
+        FWD_DOWNLOAD_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     }
 }
 
@@ -593,20 +579,20 @@ pub fn flush_forward_bytes(meta: usize) {
     let up = FWD_UPLOAD_BYTES.swap(0, Ordering::Relaxed);
     let down = FWD_DOWNLOAD_BYTES.swap(0, Ordering::Relaxed);
     if up != 0 {
-        fwd_bytes(meta, FWD_BYTES_UPLOAD).fetch_add(up, Ordering::Relaxed);
+        shared_total(meta, FWD_BYTES_UPLOAD).fetch_add(up, Ordering::Relaxed);
     }
     if down != 0 {
-        fwd_bytes(meta, FWD_BYTES_DOWNLOAD).fetch_add(down, Ordering::Relaxed);
+        shared_total(meta, FWD_BYTES_DOWNLOAD).fetch_add(down, Ordering::Relaxed);
     }
 }
 
 /// Lifetime forwarded bytes for one direction (upload or download).
 pub fn forwarded_bytes(meta: usize, upload: bool) -> u64 {
-    fwd_bytes(meta, if upload { FWD_BYTES_UPLOAD } else { FWD_BYTES_DOWNLOAD })
+    shared_total(meta, if upload { FWD_BYTES_UPLOAD } else { FWD_BYTES_DOWNLOAD })
         .load(Ordering::Relaxed)
 }
 
-fn fwd_bytes(meta: usize, offset: usize) -> &'static AtomicU64 {
+fn shared_total(meta: usize, offset: usize) -> &'static AtomicU64 {
     unsafe { &*((meta + offset) as *const AtomicU64) }
 }
 
@@ -1750,10 +1736,6 @@ pub const C_CACHE_MAINTENANCE: usize = 27;
 pub const C_CACHE_AFTER_RX: usize = 61;
 pub const C_CACHE_BEFORE_RX: usize = 62;
 pub const C_CACHE_BEFORE_TX: usize = 63;
-/// 64-bit `cntvct_el0` ticks spent inside `maintain_range`, split across two
-/// 32-bit counter slots (must stay inside the 64-slot COUNTERS array).
-pub const C_CACHE_TICKS_LO: usize = 52;
-pub const C_CACHE_TICKS_HI: usize = 53;
 
 /// Drop the redundant post-maintain `dma_publish` when the cache path already
 /// ordered completion (EL0 `dsb sy`, or seL4 flush ending in kernel `dsb`).
@@ -1787,20 +1769,9 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
     let t0 = if timed { now_ticks() } else { 0 };
     // Invalidate-only is privileged. Cleaning after RX could overwrite device data.
     if option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_)) {
-        // EL0 issues the DC ops directly: order prior payload stores into them
-        // with `dmb ishst`. The seL4 syscall path must not pay this barrier —
-        // SVC entry plus the kernel's per-line `dmb` already order stores, and
-        // an extra `dmb ishst` on BeforeTx/BeforeRx regressed download.
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("dmb ishst", options(nostack, preserves_flags)); }
         unsafe {
-            for line in (start..end).step_by(64) {
-                if matches!(operation, PayloadCache::BeforeRx) {
-                    core::arch::asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags));
-                } else {
-                    core::arch::asm!("dc cvac, {}", in(reg) line, options(nostack, preserves_flags));
-                }
-            }
+            core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
+            clean_lines(start, end, matches!(operation, PayloadCache::BeforeRx));
             core::arch::asm!("dsb sy", options(nostack, preserves_flags));
         }
     } else {
@@ -1814,11 +1785,35 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
         });
         if error != 0 { return Err(()); }
     }
-    if timed {
+    finish_maintenance(match operation {
+        PayloadCache::AfterRx(_) => C_CACHE_AFTER_RX,
+        PayloadCache::BeforeRx => C_CACHE_BEFORE_RX,
+        PayloadCache::BeforeTx(_) => C_CACHE_BEFORE_TX,
+    }, t0, 1);
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+fn clean_lines(start: usize, end: usize, invalidate: bool) {
+    for line in (start..end).step_by(64) {
+        unsafe {
+            if invalidate {
+                core::arch::asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags));
+            } else {
+                core::arch::asm!("dc cvac, {}", in(reg) line, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+fn finish_maintenance(counter: usize, t0: u64, ranges: u32) {
+    if CACHE_TIMING {
         // PD-private accumulator; flushed to shared meta on flush_counts so
         // production never pays a shared atomic per packet.
         CACHE_TICKS.fetch_add(now_ticks().wrapping_sub(t0), Ordering::Relaxed);
-        CACHE_TICKS_DIRTY.store(true, Ordering::Relaxed);
     }
     // The cache path already completed with `dsb sy` (EL0) or kernel `dsb`
     // (seL4 range flush). A further `dma_publish` is a full-system stall per
@@ -1829,13 +1824,8 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
     } else {
         barrier::dma_publish();
     }
-    count(META_VA, C_CACHE_MAINTENANCE);
-    count(META_VA, match operation {
-        PayloadCache::AfterRx(_) => C_CACHE_AFTER_RX,
-        PayloadCache::BeforeRx => C_CACHE_BEFORE_RX,
-        PayloadCache::BeforeTx(_) => C_CACHE_BEFORE_TX,
-    });
-    Ok(())
+    count_n(META_VA, C_CACHE_MAINTENANCE, ranges);
+    count_n(META_VA, counter, ranges);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -1867,7 +1857,7 @@ pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
     Ok(())
 }
 
-fn tx_ranges(refs: &[Ref], sizes: &[usize], mut clean: impl FnMut(usize, usize) -> Result<(), ()>) -> Result<(), ()> {
+fn tx_ranges(refs: &[Ref], sizes: &[usize], merge_page: bool, mut clean: impl FnMut(usize, usize) -> Result<(), ()>) -> Result<(), ()> {
     if refs.len() != sizes.len() { return Err(()); }
     let mut i = 0;
     while i < refs.len() {
@@ -1882,7 +1872,7 @@ fn tx_ranges(refs: &[Ref], sizes: &[usize], mut clean: impl FnMut(usize, usize) 
         let mut end = start + size.max(60).next_multiple_of(64);
         i += 1;
         // Only the two owned halves of one page can share a clean operation.
-        if i < refs.len() && refs[i].id() == (id ^ 1) && (14..=1514).contains(&sizes[i]) {
+        if merge_page && i < refs.len() && refs[i].id() == (id ^ 1) && (14..=1514).contains(&sizes[i]) {
             let next = payload_cache_address(refs[i].id()).ok_or(())?;
             start = start.min(next);
             end = end.max(next + sizes[i].max(60).next_multiple_of(64));
@@ -1897,7 +1887,26 @@ pub fn maintain_payload_tx_span(refs: &[Ref], sizes: &[usize]) -> Result<(), ()>
     #[cfg(all(target_arch = "aarch64", target_os = "none",
               any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
     if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) {
-        return tx_ranges(refs, sizes, |start, end| {
+        if option_env!("R5S_ZC_USER_CACHE") == Some("1") {
+            let mut ranges = 0;
+            let t0 = if CACHE_TIMING { now_ticks() } else { 0 };
+            let result = tx_ranges(refs, sizes, false, |start, end| {
+                if ranges == 0 {
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    unsafe { core::arch::asm!("dmb ishst", options(nostack, preserves_flags)); }
+                }
+                clean_lines(start, end, false);
+                ranges += 1;
+                Ok(())
+            });
+            // Complete even a partial batch before fallback can publish any reference.
+            if ranges != 0 {
+                unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+                finish_maintenance(C_CACHE_BEFORE_TX, t0, ranges);
+            }
+            return result;
+        }
+        return tx_ranges(refs, sizes, true, |start, end| {
             maintain_range(start, end, PayloadCache::BeforeTx(end - start))
         });
     }
@@ -1909,11 +1918,29 @@ pub fn maintain_payload_tx_span(refs: &[Ref], sizes: &[usize]) -> Result<(), ()>
 }
 
 #[test]
+fn direct_tx_cleans_only_prepared_lines_in_burst_order() {
+    let refs = [1, 0, 2, 7].map(|id| Ref::new(id, 1));
+    let mut ranges = Vec::new();
+    tx_ranges(&refs, &[65, 14, 0, 1514], false, |start, end| {
+        ranges.push((start - POOL_VA, end - POOL_VA));
+        Ok(())
+    }).unwrap();
+    assert_eq!(ranges, [(2048, 2176), (0, 64), (14336, 15872)]);
+    assert!(tx_ranges(&refs, &[60], false, |_, _| panic!()).is_err());
+    let mut done = 0;
+    assert!(tx_ranges(&refs, &[60, 1515, 0, 0], false, |_, _| {
+        done += 1;
+        Ok(())
+    }).is_err());
+    assert_eq!(done, 1);
+}
+
+#[test]
 fn tx_ranges_skip_unprepared_buffers_and_never_bridge_pages() {
     let run = |ids: &[u32], sizes: &[usize]| {
         let refs: Vec<_> = ids.iter().map(|&id| Ref::new(id, 1)).collect();
         let mut ranges = Vec::new();
-        tx_ranges(&refs, sizes, |start, end| {
+        tx_ranges(&refs, sizes, true, |start, end| {
             ranges.push((start - POOL_VA, end - POOL_VA));
             Ok(())
         }).unwrap();
@@ -1924,8 +1951,8 @@ fn tx_ranges_skip_unprepared_buffers_and_never_bridge_pages() {
     assert_eq!(run(&[1, 2], &[14, 65]), [(2048, 2112), (4096, 4224)]);
     assert_eq!(run(&[0, 1, 4], &[60, 0, 60]), [(0, 64), (8192, 8256)]);
     assert_eq!(run(&[0, 0], &[60, 60]), [(0, 64), (0, 64)]);
-    assert!(tx_ranges(&[Ref::new(0, 1)], &[1515], |_, _| panic!()).is_err());
-    assert!(tx_ranges(&[Ref::new(0, 1)], &[60], |_, _| Err(())).is_err());
+    assert!(tx_ranges(&[Ref::new(0, 1)], &[1515], true, |_, _| panic!()).is_err());
+    assert!(tx_ranges(&[Ref::new(0, 1)], &[60], true, |_, _| Err(())).is_err());
 }
 
 fn payload_cache_address(id: u32) -> Option<usize> {
@@ -2280,6 +2307,39 @@ mod tests {
         }
         fn base(&self) -> usize {
             self.words.as_ptr() as usize
+        }
+    }
+
+    #[test]
+    fn tx_totals_follow_egress_even_when_completion_loses_length() {
+        let meta = Meta::new();
+        let base = meta.base();
+        let mut r = alloc(base, PARTITION_LAN1).unwrap();
+        r.len = 1514;
+        publish(base, &r).unwrap();
+        submit(base, &r).unwrap();
+        note_forward_bytes(true, usize::from(r.len));
+        complete(base, &Ref::new(r.id(), r.generation())).unwrap();
+        note_forward_bytes(false, 60);
+        flush_counts(base);
+        assert_eq!(forwarded_bytes(base, true), 1514);
+        assert_eq!(forwarded_bytes(base, false), 60);
+    }
+
+    #[test]
+    fn cache_ticks_do_not_recount_or_alias_pool_borrows() {
+        let meta = Meta::new();
+        let base = meta.base();
+        count(base, C_PORT_BORROW + PARTITION_LAN1);
+        count(base, C_PORT_BORROW + PARTITION_LAN2);
+        CACHE_TICKS.store(u64::from(u32::MAX), Ordering::Relaxed);
+        flush_counts(base);
+        CACHE_TICKS.fetch_add(2, Ordering::Relaxed);
+        flush_counts(base);
+        flush_counts(base);
+        assert_eq!(cache_ticks(base), (1u64 << 32) + 1);
+        for part in [PARTITION_LAN1, PARTITION_LAN2] {
+            assert_eq!(counter(base, C_PORT_BORROW + part).load(Ordering::Relaxed), 1);
         }
     }
 

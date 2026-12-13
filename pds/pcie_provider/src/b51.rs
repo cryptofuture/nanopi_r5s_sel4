@@ -1688,6 +1688,7 @@ fn serve<I: Registers>(
                                     .map_err(|_| 171u32)?;
                                 if options != 0 { status(262).fetch_add(1, Relaxed); }
                                 zc::submit(zc::META_VA, &r).map_err(|_| 171u32)?;
+                                zc::note_forward_bytes(false, length);
                                 tx_refs[slot] = Some(r);
                                 direct_tx_slots[slot] = direct_refs;
                                 token_slots[slot] = token;
@@ -2209,6 +2210,13 @@ impl TsoState {
     ) -> Result<(), u32> {
         self.requests = self.requests.saturating_add(1);
         let n = request.nfrags as usize;
+        if n == 0 || n > request.frags.len() || n != refs.len()
+            || request.frags[..n].iter().any(|f| !(1..=crate::zc::BUFFER).contains(&(f.length as usize)))
+        {
+            self.invalid = self.invalid.saturating_add(1);
+            self.reject_all(refs);
+            return Ok(());
+        }
         let mut frags = [crate::ring::TsoFrag { bus: 0, length: 0 }; crate::tso::TSO_MAX_FRAGS];
         for (i, frag) in request.frags[..n].iter().enumerate() {
             frags[i] = crate::ring::TsoFrag { bus: frag.physical, length: frag.length as usize };
@@ -2228,13 +2236,17 @@ impl TsoState {
         let Some(index)=self.pending.iter().position(Option::is_none).filter(|_| {
             request.flags & crate::tso::SOFTWARE_SEGMENTATION==0
             && request.head_len as u32+request.payload_len.min(u32::from(request.mss))<=1514
+            && refs.iter().zip(driver.frags).all(|(r, frag)| {
+                crate::zc::buffer_physical(self.pool_pa, r.id())
+                    .and_then(|pa| dma.translate_external(pa, crate::zc::BUFFER as u64).ok()) == Some(frag.bus)
+            })
         }) else {
             return self.fallback(dma,ring,&request,refs,submitted_at,now);
         };
         let mut record=TsoPending {tso_id:request.tso_id,direct:core::mem::take(&mut self.direct),
             nfrags:n as u8,refs:[None;crate::tso::TSO_MAX_FRAGS]};
         for (i,r) in refs.iter().enumerate() {
-            crate::zc::maintain_payload(r,crate::zc::PayloadCache::BeforeTx(crate::zc::BUFFER)).map_err(|_|171u32)?;
+            crate::zc::maintain_payload(r,crate::zc::PayloadCache::BeforeTx(driver.frags[i].length)).map_err(|_|171u32)?;
             record.refs[i]=Some(*r);
         }
         self.pending[index]=Some(record);
@@ -2244,6 +2256,7 @@ impl TsoState {
                     let _=crate::zc::submit(self.meta,r);
                     submitted_at[(first+i)%SLOTS]=now;
                 }
+                crate::zc::note_forward_bytes(false,(request.head_len+request.payload_len) as usize);
                 self.hw_frames=self.hw_frames.saturating_add(1);
                 self.hw_segments_est=self.hw_segments_est.saturating_add(request.payload_len.div_ceil(u32::from(request.mss)));
             }

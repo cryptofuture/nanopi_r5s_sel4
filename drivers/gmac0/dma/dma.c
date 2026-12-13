@@ -88,7 +88,7 @@ static int desc_cache(unsigned op,struct dma_desc *d,size_t size) {
  return cache(op,(uintptr_t)d,size);
 #endif
 }
-static uint32_t rx_status(const struct dma_desc *d) {
+static uint32_t completion_status(const struct dma_desc *d) {
  uint32_t status=d->word[3];
 #ifdef R5S_GMAC_DMA_NC
  if (!(status&OWN)) __asm__ volatile("dmb oshld" ::: "memory");
@@ -101,11 +101,11 @@ static void desc_own(struct dma_desc *d,uint32_t status) {
 #endif
  d->word[3]=status;
 }
-static void ring_doorbell(unsigned offset,struct dma_desc *d) {
+static void ring_rx_doorbell(struct dma_desc *d) {
 #ifdef R5S_GMAC_DMA_NC
  __asm__ volatile("dsb oshst" ::: "memory");
 #endif
- hw_write(0,offset,bus((uintptr_t)d));
+ hw_write(0,0x1128+rx_dma_offset(),bus((uintptr_t)d));
 }
 #define MAINT_BATCH 16u
 _Static_assert(MAINT_BATCH < DMA_SLOTS/2, "RX batch must not lap the ring");
@@ -119,7 +119,7 @@ static int rx_flush(void) {
  if (count<tail) tail=count;
  if (desc_cache(0,desc(1,first),tail*DMA_STRIDE)) return -20;
  if (count>tail && desc_cache(0,desc(1,0),(count-tail)*DMA_STRIDE)) return -20;
- ring_doorbell(0x1128+rx_dma_offset(),desc(1,(rx_index+rx_slots()-1)%rx_slots()));
+ ring_rx_doorbell(desc(1,(rx_index+rx_slots()-1)%rx_slots()));
  rx_unposted=0;
  rx_batch_start=rx_index;
  return 0;
@@ -151,7 +151,7 @@ int dma_end_rx_batch(void) {
 }
 static void rx_publish(unsigned slot) {
  if (rx_batching) {rx_unposted++;return;}
- ring_doorbell(0x1128+rx_dma_offset(),desc(1,slot));
+ ring_rx_doorbell(desc(1,slot));
 }
 /* External-buffer classification: the descriptor word[0] is the record; a
  * descriptor is private when it points into the copy-buffer range of its
@@ -178,7 +178,9 @@ int dma_enabled(void) {return running;}
 void dma_begin_tx_batch(void) {
  /* Idempotent: a repeated begin inside one batch must not reset the span
   * start, or descriptors prepared earlier in the batch lose their clean. */
+#ifndef R5S_GMAC_DMA_NC
  if (!tx.batching) tx.clean_start=tx.producer;
+#endif
  tx.batching=1;
 }
 /* Inside a TX batch the span clean at dma_end_tx_batch covers every prepared
@@ -187,9 +189,12 @@ static int defer_tx_desc_clean(struct dma_desc *d) {
  return tx.batching ? 0 : desc_cache(2,d,DMA_STRIDE);
 }
 int dma_end_tx_batch(void) {
+#ifndef R5S_GMAC_DMA_NC
  int batching=tx.batching;
+#endif
  tx.batching=0;
  if (!tx.unposted) return 0;
+#ifndef R5S_GMAC_DMA_NC
  if (batching) {
   /* One wrap-aware span clean for every descriptor prepared in the batch. */
   unsigned first=tx.clean_start;
@@ -200,6 +205,7 @@ int dma_end_tx_batch(void) {
   if (count>tail && desc_cache(0,desc(0,0),(count-tail)*DMA_STRIDE)) return -20;
  }
  tx.clean_start=tx.producer;
+#endif
  /* One publication barrier orders every payload and descriptor write of the
   * batch before the doorbell may expose the descriptors to the device. */
 #if defined(__aarch64__)
@@ -209,7 +215,7 @@ int dma_end_tx_batch(void) {
 #else
 #error Unsupported DMA target
 #endif
- ring_doorbell(0x1120+tx_dma_offset(),desc(0,tx.producer));
+ hw_write(0,0x1120+tx_dma_offset(),bus((uintptr_t)desc(0,tx.producer)));
  tx.unposted=0;
  return 0;
 }
@@ -501,7 +507,7 @@ int dma_start(void) {
  hw_write(0,0,negotiated|(1u<<20)|(1u<<21)|3|(rx_checksum_active ? 1u<<27 : 0));
  if (!(hw_read(0,0)&(1u<<27))) rx_checksum_active=0;
  for (selected_rx=0;selected_rx<rx_channels;selected_rx++)
-  ring_doorbell(0x1128+rx_dma_offset(),desc(1,rx_slots()-1));
+  ring_rx_doorbell(desc(1,rx_slots()-1));
  selected_rx=0;
  return 0;
 }
@@ -574,7 +580,6 @@ int dma_reclaim_next(uint64_t *external,uint32_t *tso_id) {
 #ifndef R5S_GMAC_DMA_NC
  /* A later slot may have completed since the previous batch snapshot. */
  if (tx.desc_arm && (d->word[3]&OWN)) tx.desc_arm=0;
-#endif
  if (!tx.desc_arm) {
   unsigned span=MAINT_BATCH;
   unsigned published=tx.pending-tx.unposted;
@@ -584,12 +589,18 @@ int dma_reclaim_next(uint64_t *external,uint32_t *tso_id) {
   if (desc_cache(1,desc(0,tx.consumer),span*DMA_STRIDE)) return -20;
   tx.desc_arm=span;
  }
- if (d->word[3]&OWN) {
+#endif
+ uint32_t status=completion_status(d);
+ if (status&OWN) {
+#ifndef R5S_GMAC_DMA_NC
   tx.desc_arm=0;
+#endif
   return hw_us()-tx.sent_at[tx.consumer]>2000000?-25:0;
  }
- if (!tx.context[tx.consumer] && (d->word[3]&(0x8000u|CTX))) {
+ if (!tx.context[tx.consumer] && (status&(0x8000u|CTX))) {
+#ifndef R5S_GMAC_DMA_NC
   tx.desc_arm=0;
+#endif
   return -26;
  }
  tx.context[tx.consumer]=0;
@@ -599,8 +610,10 @@ int dma_reclaim_next(uint64_t *external,uint32_t *tso_id) {
  tx.tso_last[tx.consumer]=0;
  dma_evidence|=2;if (tx.discover[tx.consumer]) dma_evidence|=16;
  tx.pending--;tx.consumer=(tx.consumer+1)%tx_slots();dma_tx_packets++;dma_tx_retired[selected_tx]++;
+#ifndef R5S_GMAC_DMA_NC
  if (tx.desc_arm) tx.desc_arm--;
  if (!tx.consumer) tx.desc_arm=0;
+#endif
  return 1;
 }
 int dma_reclaim_full(uint64_t *external,uint32_t *tso_id) {
@@ -691,7 +704,7 @@ int dma_receive_rearm(unsigned char *packet,size_t capacity,uint64_t rearm_physi
  if (hw_read(0,0x1160+rx_dma_offset())&(1u<<12)) return -24;
  if (rx_desc_ready()) return -20;
  struct dma_desc *d=desc(1,rx_index);
- uint32_t status=rx_status(d);if (status&OWN) {rx_desc_arm=0;return 0;}
+ uint32_t status=completion_status(d);if (status&OWN) {rx_desc_arm=0;return 0;}
  if (rx_external[rx_first()+rx_index]) return 0;
  size_t length=status&0x7fff;int result=-1;
  if ((status&(FD|LD))==(FD|LD) && !(status&(0x8000u|0x40000000u)) && length>=14 && length<=1514 && length<=capacity) {
@@ -735,7 +748,7 @@ int dma_peek(unsigned *slot,uint64_t *physical,size_t *length,uint32_t *rx_proto
  if (hw_read(0,0x1160+rx_dma_offset())&(1u<<12)) return -24;
  if (rx_desc_ready()) return -20;
  struct dma_desc *d=desc(1,rx_index);
- uint32_t status=rx_status(d);
+ uint32_t status=completion_status(d);
  if (status&OWN) {rx_desc_arm=0;return 0;}
  uint32_t address=rx_external[rx_first()+rx_index];size_t n=status&0x7fff;int is_external=address!=0;
  if (!is_external) address=bus(buffer(1,rx_index));
