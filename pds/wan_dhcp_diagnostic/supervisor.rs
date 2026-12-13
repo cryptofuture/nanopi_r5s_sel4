@@ -63,6 +63,14 @@ fn init()->impl Handler {
   if option_env!("R5S_GMAC_HYBRID_IRQ")==Some("1") && time>=next_gmac_poll {
    next_gmac_poll=time+1;
    sel4_microkit::Channel::new(2).notify();
+   #[cfg(feature="router-runtime")]
+   if option_env!("R5S_B51_MSIX")==Some("1") {
+    for port in 0..2 {
+     if sent & (1<<port)==0 {continue;}
+     let waiting=unsafe {&*((0x41000000+port*0x100000+293*4) as *const AtomicU32)};
+     if waiting.load(Ordering::Acquire)==1 {sel4_microkit::Channel::new(port).notify();}
+    }
+   }
   }
   let previous=last_poll;
   if let Some(gap)=poll_deadline::missed(&mut last_poll,ticks) {

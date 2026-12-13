@@ -29,6 +29,8 @@ struct Worker {
     #[cfg(feature = "zc")]
     pending_wan_lanes: u32,
     #[cfg(feature = "zc")]
+    pending_lan_ports: u8,
+    #[cfg(feature = "zc")]
     wan_batch_route: Option<(u32, [u8; 6])>,
     #[cfg(feature = "zc")]
     tx_flows: [[Option<TxFlow>; zc::DEDICATED_TX_LANES]; 2],
@@ -435,6 +437,7 @@ impl Worker {
                         Self::prepare_lan_ref(&mut record, port);
                     }
                     if zc::publish_worker_lan_tx(refs, || zc::RefQueue::push(refs, &record) == Ok(true)) {
+                        self.pending_lan_ports |= 1 << port;
                         return true;
                     }
                     zc::retire_lan_token(zc::META_VA, stamp);
@@ -493,9 +496,8 @@ impl Worker {
     }
 
     #[cfg(feature = "gro")]
-    fn take_burst(&self, queue: usize, limit: u32) -> Option<([zc::Ref; tso::TSO_MAX_FRAGS], usize)> {
+    fn inspect_burst(&self, view: &zc::RefQueue, first: zc::Ref, limit: u32) -> Option<([zc::Ref; tso::TSO_MAX_FRAGS], usize)> {
         if limit < 2 { return None; }
-        let first = zc::RefQueue::peek(queue).ok()??;
         let valid = |r: zc::Ref| r.flags & zc::FLAG_COPY == 0
             && (54..=1514).contains(&r.len)
             && zc::status(zc::META_VA, r.id()) == (zc::CPU, r.generation());
@@ -508,7 +510,7 @@ impl Worker {
         let max = if zc::LARGE_GRO { tso::TSO_MAX_FRAGS as u32 } else { 2 };
         let mut count = 1;
         for offset in 1..limit.min(max) {
-            let Some(next) = zc::RefQueue::peek_at(queue,offset).ok().flatten() else { break };
+            let Some(next) = view.get(offset) else { break };
             if next.flags & !zc::FLAG_GRO_MASK != first.flags & !zc::FLAG_GRO_MASK
                 || next.epoch != first.epoch || !valid(next)
                 || burst[..count].iter().any(|r| r.id() == next.id())
@@ -525,7 +527,6 @@ impl Worker {
         }
         if count < 2 { return None; }
         for r in &mut burst[..count] {
-            let _=zc::RefQueue::pop(queue);
             r.flags &= !zc::FLAG_GRO_MASK;
         }
         Some((burst,count))
@@ -628,6 +629,7 @@ impl Worker {
                 }
                 queued
             });
+            if published { self.pending_lan_ports |= 1 << port; }
             if packed {
                 if published {
                     zc::count(zc::META_VA,zc::C_GRO_GROUPS);
@@ -678,8 +680,18 @@ impl Worker {
         let mut drops = 0;
         let mut remaining = limit;
         while remaining != 0 {
+            #[cfg(feature = "zc")]
+            let burst_limit = if refs == zc::fast_wan_requests(ID) {
+                // LAN_RETRY wakes this worker even without another WAN arrival.
+                zc::download_limit(&self.held_lan, remaining)
+            } else { remaining };
+            #[cfg(feature = "zc")]
+            if burst_limit == 0 { break; }
+            #[cfg(feature = "zc")]
+            let Ok(Some((view, mut r))) = zc::RefQueue::front(refs) else { break };
             #[cfg(feature = "gro")]
-            if let Some((mut burst,count)) = self.take_burst(refs,remaining) {
+            if let Some((mut burst,count)) = self.inspect_burst(&view,r,burst_limit) {
+                if view.advance(count as u32).is_err() { break; }
                 received += count as u32;
                 remaining -= count as u32;
                 let wan=burst[0].flags & zc::FLAG_WAN!=0;
@@ -691,7 +703,7 @@ impl Worker {
             remaining -= 1;
             #[cfg(feature = "zc")]
             {
-                let Ok(Some(mut r)) = zc::RefQueue::pop(refs) else { break };
+                if view.advance(1).is_err() { break; }
                 if r.flags & zc::FLAG_COPY == 0 {
                     r.flags &= !zc::FLAG_GRO_MASK;
                     received += 1;
@@ -747,6 +759,7 @@ impl Worker {
                         let stamp = zc::arm_lan_token(zc::META_VA, ID as u32, r5s_router_core::ipat(frame,30) & 255);
                         if zc::publish_worker_lan_tx(refs, || zc::RefQueue::push_copy_token_at(refs, revision, stamp,
                             || queue::push(zc::worker_lan_frames(port, lane), revision, frame)) == Ok(true)) {
+                            self.pending_lan_ports |= 1 << port;
                             return true;
                         }
                         zc::retire_lan_token(zc::META_VA, stamp);
@@ -811,6 +824,8 @@ fn init() -> impl Handler {
         #[cfg(feature = "zc")]
         pending_wan_lanes: 0,
         #[cfg(feature = "zc")]
+        pending_lan_ports: 0,
+        #[cfg(feature = "zc")]
         wan_batch_route: None,
         #[cfg(feature = "zc")]
         steering_cursor: ID * zc::STEERING_SLOTS / 4,
@@ -869,9 +884,7 @@ impl Handler for Worker {
                         zc::count(zc::META_VA, zc::WORKER_TX_WAKEUPS);
                         sel4_microkit::Channel::new(1).notify();
                     }
-                    // A short drain empties the route: zero the snapshot so
-                    // this pass does not re-poll it (a producer push during
-                    // the drain re-arms the wake and the next pass picks it up).
+                    // A short drain is empty or waiting for a LAN retry.
                     pending[index] = if count < limit { 0 } else { pending[index] - count };
                     received += count;
                     drops += dropped;
@@ -886,6 +899,14 @@ impl Handler for Worker {
         let (received, drops) = self.drain(now, input, queue::COUNT);
         #[cfg(feature = "zc")]
         if option_env!("R5S_WORKER_LAN_EGRESS") == Some("1") {
+            if zc::lan_irq_wait_enabled() {
+                let ports = core::mem::take(&mut self.pending_lan_ports);
+                for port in 0..2 {
+                    if ports & (1 << port) != 0 && zc::signal_lan_tx(zc::META_VA, port) {
+                        Channel::new(2 + port).notify();
+                    }
+                }
+            }
             for (port, lane) in (0..2).flat_map(|port|
                 (0..zc::TX_FLOW_LANES).map(move |lane| (port, ID * zc::TX_FLOW_LANES + lane))) {
                 let refs = zc::worker_lan_refs(port, lane);

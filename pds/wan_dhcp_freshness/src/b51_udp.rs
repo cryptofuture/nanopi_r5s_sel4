@@ -92,6 +92,22 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
     if words_on_wire >= 360 {
         use crate::zc;
         words[25] = if words_on_wire >= 364 {13} else {12};
+        if words_on_wire == 360 && option_env!("R5S_SDK_CONFIG") == Some("debug")
+            && words[6] & (1 << 27) != 0 {
+            words[325] = 0x49525131;
+            for (i, out) in words[326..328].iter_mut().enumerate() {
+                let counter = unsafe { &*(0x40002000 as *const core::sync::atomic::AtomicU32).add(201 + i) };
+                *out = counter.load(core::sync::atomic::Ordering::Relaxed);
+            }
+            if zc::lan_irq_wait_enabled() {
+                for port in 0..2 {
+                    if words[26] & (1 << port) == 0 { continue; }
+                    let base = (0x41000000 + port * 0x100000) as *const core::sync::atomic::AtomicU32;
+                    words[358 + port] = unsafe { &*base.add(294) }.load(core::sync::atomic::Ordering::Relaxed);
+                    words[334] |= 1 << (18 + port);
+                }
+            }
+        }
         if words_on_wire >= 364 {
             for (index, word) in words[360..363].iter_mut().enumerate() {
                 *word = zc::counter(zc::META_VA, zc::C_PORT_BORROW + index)

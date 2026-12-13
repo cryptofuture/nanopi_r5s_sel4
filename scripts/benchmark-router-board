@@ -104,7 +104,8 @@ def queue_deltas(before_file, after_file):
             start, end = (s | {"worker_tx_" + k: v for k, v in s["worker_tx"].items()}
                           for s in (start, end))
         for key in ("rx_allocation_failures", "rx_copied_packets", "rx_copied_bytes",
-                    "rx_queue_drops", "tx_queue_drops", "dma_drops", "rx_completed", "tx_completed",
+                    "rx_queue_drops", "rx_ref_queue_drops", "rx_unavailable_events",
+                    "tx_queue_drops", "dma_drops", "rx_completed", "tx_completed",
                     "rx_unavailable_events", "nat_copy_checksum_bypass",
                     "cache_maintenance", "tx_route_blocked", "tx_stale_revision", "tx_tso_deferred", "tx_age_corrected",
                     "worker_tx_notifications", "worker_tx_dequeued", "worker_tx_queue_full",
@@ -147,6 +148,15 @@ def iperf_metrics(name, options):
                                  "receiver_bps": receiver.get("bits_per_second"),
                                  "tcp_retransmits": sender.get("retransmits"),
                                  **{key: receiver.get(key) for key in ("packets", "lost_packets", "lost_percent", "jitter_ms")}}
+    if "--bidir" not in options and len(directions) == 1:
+        intervals = [row["sum"] for row in raw.get("intervals", [])
+                     if "sum" in row and not row["sum"].get("omitted")]
+        if len(intervals) >= 20:
+            metrics = next(iter(directions.values()))
+            for side, window in (("first", intervals[:10]), ("last", intervals[-10:])):
+                if all(0.9 <= row.get("seconds", 0) <= 1.1 and "bytes" in row for row in window):
+                    metrics[f"client_{side}_10s_bps"] = (
+                        sum(row["bytes"] for row in window) * 8 / sum(row["seconds"] for row in window))
     return directions
 
 
@@ -169,6 +179,7 @@ def run_case(name, options):
         command = ["iperf3", "-J", "-c", args.server, "-p", str(args.server_port), "-t", str(args.seconds), *options]
         if args.bind:
             command.extend(["-B", args.bind])
+        started_unix = time.time()
         traffic = start(f"{name}.json", command)
         started = time.monotonic()
         end = started + args.seconds + 15
@@ -193,6 +204,7 @@ def run_case(name, options):
                 traffic.wait(timeout=min(sample, end) - now)
             except subprocess.TimeoutExpired:
                 continue
+        ended_unix = time.time()
         # Let ping write its summary before the handles close.
         deadline = started + args.seconds + 5
         for process in probes:
@@ -203,7 +215,7 @@ def run_case(name, options):
                 process.wait()
     metrics = iperf_metrics(name, options)
     return {"exit_code": traffic.returncode, "options": options, **latency(ping_file),
-            "iperf": metrics, "loaded_status": status,
+            "iperf": metrics, "loaded_status": status, "started_unix": started_unix, "ended_unix": ended_unix,
             "gateway": latency(f"{name}-gateway.txt") if args.gateway else None}
 
 

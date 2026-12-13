@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Summarize interleaved read-b51-udp --speedtest reports over a selected phase."""
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+def counters(sample):
+    for name in ("lan1", "lan2", "wan", "zc"):
+        block = sample.get(name) or {}
+        for key, value in block.items():
+            if key == "speed_mbps":
+                continue
+            if type(value) is int:
+                yield f"{name}.{key}", value
+            elif key in ("worker_tx", "cache_ops"):
+                for field, n in value.items():
+                    yield f"{name}.{key}.{field}", n
+            elif key.endswith("retired_descriptors"):
+                for i, n in enumerate(value):
+                    yield f"{name}.{key}.{i}", n
+    for port, info in sample.get("msix", {}).items():
+        for field in ("rx_notifications", "tx_notifications"):
+            yield f"{port}.{field}", info.get(field)
+    for worker in sample.get("workers", []):
+        for key, n in worker.items():
+            if key != "worker":
+                yield f"worker{worker['worker']}.{key}", n
+
+
+def rate(points):
+    elapsed = points[-1][0] - points[0][0]
+    return round(8e-6 * (points[-1][1] - points[0][1]) / elapsed, 3)
+
+
+def throughput(points):
+    if len(points) < 2:
+        return {"status": "missing_samples"}
+    if any(b < a for (_, a), (_, b) in zip(points, points[1:])):
+        return {"status": "counter_reset"}
+    start, end = points[0][0], points[-1][0]
+    result = dict(start=start, end=end, mean_mbps=rate(points))
+    if any(b - a > 5 for (a, _), (b, _) in zip(points, points[1:])):
+        return dict(result, status="sampling_gap")
+    # Separate bulk traffic from idle traffic and reverse ACKs in these captures.
+    if result["mean_mbps"] < 10:
+        return dict(result, status="insufficient_traffic")
+    if end - start < 20:
+        return dict(result, status="short_window")
+    first = [p for p in points if p[0] <= start + 10]
+    last = [p for p in points if p[0] >= end - 10]
+    return dict(result, status="window_measured", first_mbps=rate(first), last_mbps=rate(last),
+                first_seconds=round(first[-1][0] - start, 3), last_seconds=round(end - last[0][0], 3))
+
+
+def summarize(samples, start=0, end=math.inf):
+    series, clocks, peaks = {}, set(), {}
+    previous = -1
+    missed = count = 0
+    for sample in samples:
+        t = sample["seconds"]
+        if not math.isfinite(t) or t <= previous or t < 0:
+            raise ValueError("Expected increasing nonnegative timestamps")
+        previous = t
+        if not start <= t <= end:
+            continue
+        count += 1
+        missed += "missed" in sample
+        if "platform_clocks" in sample:
+            clocks.add(tuple(sample["platform_clocks"]["armclk_hz"]))
+        for key, value in counters(sample):
+            if type(value) is int:
+                series.setdefault(key, []).append((t, value))
+        for port in ("lan1", "lan2"):
+            for i, n in enumerate((sample.get(port) or {}).get("direct_worker_tx_pending", [])):
+                key = f"{port}.worker{i}"
+                peaks[key] = max(peaks.get(key, 0), n)
+    if not count:
+        raise ValueError("No samples in selected window")
+    deltas = {}
+    resets = []
+    for key, points in series.items():
+        valid = len(points) > 1
+        if any(b < a for (_, a), (_, b) in zip(points, points[1:])):
+            resets.append(key)
+            valid = False
+        deltas[key] = dict(start=points[0][0], end=points[-1][0],
+                           delta=points[-1][1] - points[0][1] if valid else None)
+        if valid and key in ("wan.worker_tx.wake_passes", "wan.worker_tx.notifications",
+                              "wan.irq_deliveries", "wan.irq_without_dma"):
+            deltas[key]["per_second"] = round(deltas[key]["delta"] / (points[-1][0] - points[0][0]), 1)
+    rates = {d: throughput(series.get(f"zc.forwarded_{d}_bytes", [])) for d in ("download", "upload")}
+    download = rates["download"]
+    if download.get("mean_mbps") == 0 and any(
+        (deltas.get(f"lan{port}.tx_completed", {}).get("delta") or 0) > 0 for port in (1, 2)
+    ):
+        download.update(status="tx_without_forwarded_bytes", mean_mbps=None)
+    return dict(records=count, missed=missed, armclk_hz=[list(c) for c in sorted(clocks, key=str)],
+                forwarded=rates, sampled_tx_backlog_peak=peaks, resets=resets, counters=deltas)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("--start", type=float, default=0, help="Phase start in capture seconds")
+    parser.add_argument("--end", type=float, default=math.inf, help="Phase end in capture seconds")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(summarize(json.loads(args.capture.read_text()), args.start, args.end), indent=2))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        parser.error(str(error))

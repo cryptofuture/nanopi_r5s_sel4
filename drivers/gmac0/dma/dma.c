@@ -14,6 +14,9 @@
 #define IRQ_NORMAL (1u<<15)
 #define IRQ_RX (1u<<6)
 #define IRQ_TX 1u
+#define MMC_RX_MASK 0x70c
+#define MMC_TX_MASK 0x710
+#define MMC_RX_IPC_MASK 0x800
 struct tx_ring {
  unsigned producer,consumer,pending;
  unsigned batching,unposted,clean_start;
@@ -55,6 +58,10 @@ int dma_select_rx(unsigned channel) {
  return 0;
 }
 uint32_t dma_rx_irq;
+uint32_t dma_hw_features[4];
+static int mask_mmc_irqs(void) {
+ return dma_rx_irq && (dma_hw_features[0] & (1u<<8));
+}
 static uint32_t rx_external[DMA_SLOTS];
 uint32_t dma_evidence;
 uint32_t dma_tx_ipv4_checksums, dma_tx_ipv4_checksum_active;
@@ -281,6 +288,8 @@ int dma_allowed(unsigned region,unsigned offset,uint32_t value) {
  switch (offset) {
  case 0: return (value&~((rx_checksum_active ? 1u<<27 : 0)|3u|(1u<<13)|(1u<<14)|(1u<<15)|(1u<<20)|(1u<<21)))==0;
  case 0x8:case 0x70:case 0x90:case 0xb4:case 0x1110:case 0x1118:return value==0;
+ case MMC_RX_MASK:case MMC_TX_MASK:case MMC_RX_IPC_MASK:
+  return !running && mask_mmc_irqs() && value==UINT32_MAX;
  case 0x1134:return value==0 || value==irq_mask(0);
  case 0x1160:return value!=0 && (value&~irq_mask(0))==0;
  case 0x11b4:return (tx_channels==2 || rx_channels==2) && (value==0 || value==irq_mask(1));
@@ -340,7 +349,7 @@ static int arm_rx(unsigned i) {
 #define R5S_GMAC_PBL 8
 #endif
 _Static_assert(R5S_GMAC_PBL == 8 || R5S_GMAC_PBL == 16 || R5S_GMAC_PBL == 32, "DMA PBL");
-uint32_t dma_hw_features[4], dma_hw_features_valid, dma_pbl, dma_pbl_requested, dma_axi_config;
+uint32_t dma_hw_features_valid, dma_pbl, dma_pbl_requested, dma_axi_config;
 
 int dma_start(void) {
  uint64_t physical=dma_physical();uintptr_t virt=dma_virtual();
@@ -408,6 +417,12 @@ int dma_start(void) {
  selected_rx=0;
  hw_write(0,0x300,0x00000100);hw_write(0,0x304,0x53355202);
  hw_write(0,8,0);hw_write(0,0x70,0);hw_write(0,0x90,0);hw_write(0,0xb4,0);hw_write(0,0x1134,0);
+ // MMC has separate interrupt masks. DMA completion acknowledgements cannot clear it.
+ if (mask_mmc_irqs()) {
+  hw_write(0,MMC_RX_MASK,UINT32_MAX);
+  hw_write(0,MMC_TX_MASK,UINT32_MAX);
+  hw_write(0,MMC_RX_IPC_MASK,UINT32_MAX);
+ }
  hw_write(0,0xa0,rx_channels==2?0xau:2u);
  hw_write(0,0xa4,rx_channels==2?0x110000u:0x100000u);
  tx_mtl=(((128u<<tx_bits)/(256*tx_channels)-1)<<16)|0xa;

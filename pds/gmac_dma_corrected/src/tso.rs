@@ -1333,7 +1333,7 @@ pub struct QueuedGroup {
 }
 
 #[cfg(all(feature = "zc", target_os = "none"))]
-pub fn queued_group(queue: usize, first: crate::zc::Ref) -> Option<QueuedGroup> {
+pub fn queued_group(queue: &crate::zc::RefQueue, first: crate::zc::Ref) -> Option<QueuedGroup> {
     if first.flags & crate::zc::FLAG_COPY != 0 || !(1..=crate::zc::BUFFER).contains(&usize::from(first.len)) {
         return None;
     }
@@ -1343,7 +1343,7 @@ pub fn queued_group(queue: usize, first: crate::zc::Ref) -> Option<QueuedGroup> 
     let mut bytes = first_payload;
     let mut gmac_slots = 2 + first_payload.div_ceil(TSO_MAX_CHUNK);
     for offset in 1..TSO_MAX_FRAGS as u32 {
-        let next = crate::zc::RefQueue::peek_at(queue, offset).ok()??;
+        let next = queue.get(offset)?;
         if next.epoch != first.epoch || next.flags & crate::zc::FLAG_COPY != 0
             || !(1..=crate::zc::BUFFER).contains(&usize::from(next.len))
         {

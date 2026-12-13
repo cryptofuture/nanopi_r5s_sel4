@@ -232,7 +232,14 @@ impl Handler for Driver {
    if zc::WORKER_TX_EVENT_DRIVEN {
     zc::count(zc::META_VA, zc::WORKER_TX_WAKE_PASSES);
    }
-   if unsafe {dma_irq_begin()} & (1 << 6) != 0 {
+   let status=unsafe {dma_irq_begin()};
+   if option_env!("R5S_SDK_CONFIG")==Some("debug") && channels.contains(irq) {
+    word(804).fetch_add(1,Ordering::Relaxed);
+    if status & ((1 << 6) | 1)==0 {
+     word(808).fetch_add(1,Ordering::Relaxed);
+    }
+   }
+   if status & (1 << 6) != 0 {
     IRQ_EVENTS.fetch_add(1,Ordering::Relaxed);
    }
    let mut extra_tx_available=true;
@@ -532,10 +539,11 @@ fn wan_rx_queue(frame:&[u8],revision:Option<u32>)->Option<(usize,usize,Option<u3
 fn tx_batch(refs:usize,copies:usize,epoch:u32,budget:u32) -> bool {
  let mut processed=false;
  for _ in 0..budget {
+  let Ok(Some((view,head)))=zc::RefQueue::front(refs) else {break};
   #[cfg(feature="tso")]
-  if let Ok(Some(head))=zc::RefQueue::peek(refs) {
+  {
    if head.flags & tso::FLAG_TSO_FIRST != 0 {
-    if let Some(group)=tso::queued_group(refs,head) {
+    if let Some(group)=tso::queued_group(&view,head) {
      let stale=head.flags & tso::FLAG_TSO_GRO!=0 && head.epoch!=epoch;
      let hardware=unsafe {dma_tso_available()}!=0
       && (head.flags & tso::FLAG_TSO_GRO==0 || option_env!("R5S_GRO_TSO")==Some("1"));
@@ -555,7 +563,7 @@ fn tx_batch(refs:usize,copies:usize,epoch:u32,budget:u32) -> bool {
       break;
      }
     } else {
-     let _=zc::RefQueue::pop(refs);
+     if view.advance(1).is_err() {fatal(40);}
      let _=zc::reject(zc::META_VA,&head);
      tso_counters().note_invalid();
      processed=true;
@@ -564,7 +572,8 @@ fn tx_batch(refs:usize,copies:usize,epoch:u32,budget:u32) -> bool {
    }
   }
   if unsafe {dma_tx_available()}==0 {break;}
-  let Ok(Some(r))=zc::RefQueue::pop(refs) else {break};
+  if view.advance(1).is_err() {fatal(40);}
+  let r=head;
   processed=true;
   if r.flags & zc::FLAG_COPY == 0 {
     #[cfg(feature="tso")]
@@ -789,19 +798,19 @@ fn tx_worker_wan(lane:usize,enabled:bool,now:u64,limit:u32,revision:Option<u32>,
  let mut processed=0;
  for _ in 0..limit {
   if enabled && unsafe {dma_tx_available()}==0 {break;}
-  let Ok(Some(head))=zc::RefQueue::peek(refs) else {break};
+  let Ok(Some((view,head)))=zc::RefQueue::front(refs) else {break};
   #[cfg(feature="tso")]
   if head.flags & tso::FLAG_TSO_MASK != 0 {
    let group=(head.flags & tso::FLAG_TSO_MASK == tso::FLAG_TSO_FIRST)
-    .then(|| tso::queued_group(refs,head)).flatten();
+    .then(|| tso::queued_group(&view,head)).flatten();
    let Some(group)=group else {
-    let _=zc::RefQueue::pop(refs);
+    if view.advance(1).is_err() {fatal(40);}
     let _=zc::reject(zc::META_VA,&head);
     tso_counters().note_invalid();
     processed+=1;
     continue;
    };
-   let created=zc::RefQueue::peek_at(refs,1).ok().flatten().map_or(0,|next| next.meta);
+   let created=view.get(1).map_or(0,|next| next.meta);
    let stale=!enabled || zc::wan_tx_expired(now as u32,created,||(hw_us()/1000) as u32)
      || revision.is_some_and(|current| current!=head.epoch);
    let gateway=(!stale && revision==Some(head.epoch)).then_some(gateway).flatten();
@@ -816,8 +825,8 @@ fn tx_worker_wan(lane:usize,enabled:bool,now:u64,limit:u32,revision:Option<u32>,
      zc::count(zc::META_VA,zc::C_GMAC_GROUP_DEFERRED);
      break;
     }
-    let Ok(Some(first))=zc::RefQueue::pop(refs) else {fatal(40)};
-    handle_tso_group(refs,first,gateway);
+    if view.advance(1).is_err() {fatal(40);}
+    handle_tso_group(refs,head,gateway);
    } else {
     for _ in 0..group.fragments {
      let Ok(Some(record))=zc::RefQueue::pop(refs) else {fatal(40)};
@@ -837,7 +846,8 @@ fn tx_worker_wan(lane:usize,enabled:bool,now:u64,limit:u32,revision:Option<u32>,
    break;
   }
   if revision.is_some() && !matches {zc::count(zc::META_VA,zc::C_GMAC_STALE);}
-  let Ok(Some(record))=zc::RefQueue::pop(refs) else {fatal(40);};
+  if view.advance(1).is_err() {fatal(40);}
+  let record=head;
   processed+=1;
   if record.flags & zc::FLAG_COPY!=0 {
    let result=unsafe {queue::consume_in_place(copies, |frame,tag| {
