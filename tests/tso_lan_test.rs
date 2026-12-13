@@ -230,6 +230,20 @@ fn flag_tso_group_drains_to_giant_send_descriptors() {
 }
 
 #[test]
+fn oversized_fragment_cannot_consume_the_next_pool_buffer() {
+    let mut f = Fixture::new();
+    let mut refs = group_refs(&f);
+    refs[1].len = (zc::BUFFER + 1) as u16;
+    push_all(&f, &refs);
+    drain_first(&mut f, 42);
+    assert_eq!(f.state.invalid, 1);
+    assert_eq!(f.dma.tx_inflight(), 0);
+    for r in refs {
+        assert_eq!(f.state_of(r.id()), zc::FREE);
+    }
+}
+
+#[test]
 fn malformed_groups_reject_refs_and_count_invalid() {
     let meta = tso::pack_first_meta(1460, false, 20);
     // A non-TSO reference mid-group terminates the group as malformed.

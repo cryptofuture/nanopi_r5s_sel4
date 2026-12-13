@@ -181,7 +181,7 @@ impl Worker {
 
     /// Write the final L2 header, hardware checksum fields and Ethernet
     /// padding for a WAN-bound payload on the worker core. The caller must
-    /// cache-maintain the buffer before applying [`Self::wan_ref_ready`].
+    /// cache-maintain the buffer before applying [`Self::tx_ref_ready`].
     #[cfg(feature = "zc")]
     fn wan_ref_payload(record: &zc::Ref, mac: [u8; 6]) -> Option<(usize, bool)> {
         let frame = unsafe {core::slice::from_raw_parts_mut(
@@ -204,9 +204,9 @@ impl Worker {
         Some((size, transport))
     }
 
-    /// Mark a payload-finalised record ready for the GMAC submit path.
+    /// Mark a cleaned record ready for driver submission.
     #[cfg(feature = "zc")]
-    fn wan_ref_ready(record: &mut zc::Ref, size: usize, transport: bool) {
+    fn tx_ref_ready(record: &mut zc::Ref, size: usize, transport: bool) {
         record.len = size as u16;
         record.flags |= zc::FLAG_WAN_READY;
         if transport { record.flags |= zc::FLAG_WAN_TRANSPORT_READY; }
@@ -223,20 +223,16 @@ impl Worker {
         if zc::maintain_payload(record, zc::PayloadCache::BeforeTx(size.max(60))).is_err() {
             return;
         }
-        Self::wan_ref_ready(record, size, transport);
+        Self::tx_ref_ready(record, size, transport);
     }
 
-    /// Finalise a WAN-bound burst with one cache clean covering every buffer
-    /// in it. Records whose header write fails stay unprepared; if the span
-    /// clean fails, each record falls back to its own maintenance call and is
-    /// prepared or left unprepared independently.
-    #[cfg(feature = "zc")]
-    fn prepare_wan_ref_burst(records: &mut [zc::Ref], mac: [u8; 6]) {
+    #[cfg(feature = "gro")]
+    fn prepare_ref_burst(records: &mut [zc::Ref], payload: impl Fn(&zc::Ref) -> Option<(usize, bool)>) {
         let mut sizes = [0usize; tso::TSO_MAX_FRAGS];
         let mut transports = [false; tso::TSO_MAX_FRAGS];
         if records.len() > sizes.len() { return; }
         for (index, record) in records.iter().enumerate() {
-            if let Some((size, transport)) = Self::wan_ref_payload(record, mac) {
+            if let Some((size, transport)) = payload(record) {
                 sizes[index] = size;
                 transports[index] = transport;
             }
@@ -248,7 +244,7 @@ impl Worker {
             let cleaned = if spanned { Ok(()) }
                 else { zc::maintain_payload(record, zc::PayloadCache::BeforeTx(size.max(60))) };
             if cleaned.is_ok() {
-                Self::wan_ref_ready(record, size, transports[index]);
+                Self::tx_ref_ready(record, size, transports[index]);
             }
         }
     }
@@ -265,14 +261,8 @@ impl Worker {
             }
     }
 
-    /// Finalise a LAN-bound payload on the worker core: checksum seed fields
-    /// (when the driver will insert checksums) and Ethernet padding are
-    /// written here and the buffer is cache-maintained, so the b51 submits
-    /// without per-packet payload work. On maintenance failure the record is
-    /// left unprepared and the driver keeps its per-packet fallback path.
-    /// The L2 header must already be written (lan_egress / egress loop).
     #[cfg(feature = "zc")]
-    fn prepare_lan_ref(record: &mut zc::Ref, port: usize) {
+    fn lan_ref_payload(record: &zc::Ref, port: usize) -> (usize, bool) {
         let length = usize::from(record.len);
         let frame = unsafe {core::slice::from_raw_parts_mut(
             (zc::POOL_VA + record.id() as usize * zc::BUFFER) as *mut u8, zc::BUFFER)};
@@ -282,11 +272,15 @@ impl Worker {
                 zc::TxChecksum::None
             );
         if length < 60 { frame[length..60].fill(0); }
-        if zc::maintain_payload(record, zc::PayloadCache::BeforeTx(length.max(60))).is_err() {
-            return;
+        (length, transport)
+    }
+
+    #[cfg(feature = "zc")]
+    fn prepare_lan_ref(record: &mut zc::Ref, port: usize) {
+        let (length, transport) = Self::lan_ref_payload(record, port);
+        if zc::maintain_payload(record, zc::PayloadCache::BeforeTx(length.max(60))).is_ok() {
+            Self::tx_ref_ready(record, length, transport);
         }
-        record.flags |= zc::FLAG_WAN_READY;
-        if transport { record.flags |= zc::FLAG_WAN_TRANSPORT_READY; }
     }
 
     #[cfg(feature = "zc")]
@@ -585,7 +579,7 @@ impl Worker {
                 return true;
             }
             if let Some(mac) = self.wan_batch_route.filter(|(epoch,_)| *epoch == first.epoch).map(|(_,mac)| mac) {
-                Self::prepare_wan_ref_burst(&mut records[..refs.len()], mac);
+                Self::prepare_ref_burst(&mut records[..refs.len()], |r| Self::wan_ref_payload(r, mac));
             }
             return self.worker_tx_published(queue,
                 zc::RefQueue::push_batch(queue, &records[..refs.len()]) == Ok(true));
@@ -624,9 +618,9 @@ impl Worker {
                     let stamp = zc::arm_lan_token(zc::META_VA, ID as u32, ip & 255);
                     r.flags |= zc::FLAG_LAN_TOKEN;
                     r.meta = (r.meta & 0xffff) | stamp << 16;
-                    if !packed && option_env!("R5S_WORKER_LAN_PREP") == Some("1") {
-                        Self::prepare_lan_ref(r, port);
-                    }
+                }
+                if !packed && option_env!("R5S_WORKER_LAN_PREP") == Some("1") {
+                    Self::prepare_ref_burst(&mut records[..count], |r| Some(Self::lan_ref_payload(r, port)));
                 }
                 let queued = zc::RefQueue::push_batch(queue,&records[..refs.len()])==Ok(true);
                 if !queued {

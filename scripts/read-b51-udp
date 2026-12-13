@@ -41,12 +41,12 @@ def parse_reply(data, nonce):
     return dict(state=("waiting", "live", "terminal")[state], provider_phase=words[7], **result)
 
 
-def fetch(host, timeout, live, scheduler=False, rss=False, lan_tx=False, queues=False, workers=False):
+def fetch(host, timeout, live, scheduler=False, rss=False, lan_tx=False, queues=False, workers=False, channels=False):
     deadline = time.monotonic() + timeout
     last = None
     step = 0
     # 364 words plus the diagnostic, UDP and IPv4 headers fill the 1500-byte MTU.
-    schema = 352 if workers else 364 if queues else 348 if lan_tx else 346 if rss else 336 if scheduler else WORD_SIZES[0]
+    schema = 352 if workers else (360 if channels else 364) if queues else 348 if lan_tx else 346 if rss else 336 if scheduler else WORD_SIZES[0]
     required = 14 if workers else 11 if queues else 10 if lan_tx else 9 if rss else 8 if scheduler else None
     failures = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -93,14 +93,16 @@ def speedtest_samples(host, seconds):
         "lan1": lan, "lan2": lan,
         "wan": ("speed_mbps", "worker_tx", "tx_age_corrected", "tx_route_blocked", "tx_tso_deferred",
                 "tx_channel_retired_descriptors", "rx_channel_retired_descriptors", "dma_drops"),
-        "zc": ("queue_drops", "allocation_failures", "ownership_errors", "mapping_failures"),
+        "zc": ("queue_drops", "allocation_failures", "ownership_errors", "mapping_failures",
+               "cache_ops", "cache_timer_ticks", "forwarded_upload_bytes", "forwarded_download_bytes"),
     }
     start = time.monotonic()
     samples = []
     while time.monotonic() - start < seconds:
         workers = len(samples) % 2 == 1
         try:
-            data = fetch(host, 1, True, queues=not workers, workers=workers)
+            # Schema 12 retains the clocks and DMA counts overlaid by schema 13.
+            data = fetch(host, 1, True, queues=not workers, workers=workers, channels=len(samples) % 4 == 2)
             if data["state"] != "live":
                 raise ValueError("Speedtest capture requires a live debug router")
             if workers:
@@ -109,6 +111,8 @@ def speedtest_samples(host, seconds):
                     sample["msix"] = data["msix"]
             else:
                 sample = {}
+                if data.get("version") in (11, 12) and "platform_clocks" in data:
+                    sample["platform_clocks"] = data["platform_clocks"]
                 for name, keys in fields.items():
                     values = data.get(name) or {}
                     sample[name] = {key: values[key] for key in keys if key in values}
@@ -150,8 +154,9 @@ def throughput_monitor(host, interval, count=None, timeout=150):
         lan1 = data.get("lan1") or {}
         lan2 = data.get("lan2") or {}
         wan = data.get("wan") or {}
-        packets_up = (wan.get("rx_packets") or 0) + sum(
-            (p.get("rx_packets") or 0) for p in (lan1, lan2))
+        packets_up = wan.get("tx_packets")
+        if packets_up is None:
+            packets_up = sum((p.get("rx_packets") or 0) for p in (lan1, lan2))
         packets_down = (lan1.get("tx_completed") or 0) + (lan2.get("tx_completed") or 0)
         if upload is None:
             upload = (lan1.get("rx_bytes") or 0) + (lan2.get("rx_bytes") or 0)
@@ -189,7 +194,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("router_ip", type=IPv4Address, help="WAN lease or LAN gateway with LAN status enabled")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--scheduler", action="store_true", help="request per-core PMU measurements from a benchmark image")
+    mode.add_argument("--scheduler", action="store_true", help="request CPU clocks and, on benchmark images, per-core PMU measurements")
     mode.add_argument("--rss", action="store_true", help="request RTL8125 per-queue counters from an RSS image")
     mode.add_argument("--queues", action="store_true", help="request GMAC and RTL8125 descriptor counts by queue")
     mode.add_argument("--workers", action="store_true", help="request directional worker and rejection counters")

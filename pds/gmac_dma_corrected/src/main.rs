@@ -644,7 +644,7 @@ fn send_tx_ref(r:zc::Ref,next_hop:Option<[u8;6]>) -> bool {
         && zc::maintain_payload(&r, zc::PayloadCache::BeforeTx(length.max(60))).is_err() {fatal(20);}
     let result=unsafe {dma_send_ref(physical,length,checksum)};
     if result<=0 {fatal(if result==0 {21} else {(-result) as u32});}
-    let _=zc::submit(zc::META_VA,&r);
+    if zc::submit(zc::META_VA,&r).is_ok() {zc::note_forward_bytes(true,length);}
  true
 }
 
@@ -1010,6 +1010,7 @@ fn submit_tso_request(lane:usize,request:&tso::TsoRequest,refs:&[Option<zc::Ref>
   let result=unsafe {dma_send_tso(request as *const tso::TsoRequest)};
   if result>0 {
    tso_counters().note_hw(segs);
+   zc::note_forward_bytes(true,(request.head_len+request.payload_len) as usize);
    for r in refs.iter().flatten() {let _=zc::submit(zc::META_VA,r);}
    return true;
   }

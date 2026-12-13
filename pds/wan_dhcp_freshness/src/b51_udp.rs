@@ -123,10 +123,9 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
                 .load(core::sync::atomic::Ordering::Relaxed);
             words[355] = zc::counter(zc::META_VA, zc::C_CACHE_BEFORE_TX)
                 .load(core::sync::atomic::Ordering::Relaxed);
-            words[356] = zc::counter(zc::META_VA, zc::C_CACHE_TICKS_LO)
-                .load(core::sync::atomic::Ordering::Relaxed);
-            words[357] = zc::counter(zc::META_VA, zc::C_CACHE_TICKS_HI)
-                .load(core::sync::atomic::Ordering::Relaxed);
+            let ticks = zc::cache_ticks(zc::META_VA);
+            words[356] = ticks as u32;
+            words[357] = (ticks >> 32) as u32;
             /* GMAC PBL requested, beside the effective value in word 5. */
             let _ = unsafe {
                 &*((0x40002000 as *const core::sync::atomic::AtomicU32).add(200))
