@@ -566,6 +566,7 @@ static FWD_DOWNLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // GMAC completion reconstructs the handle without the original frame length.
 pub fn note_forward_bytes(upload: bool, len: usize) {
+    if !cfg!(test) && option_env!("R5S_SDK_CONFIG") == Some("release") { return; }
     if upload {
         FWD_UPLOAD_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     } else {
@@ -576,13 +577,11 @@ pub fn note_forward_bytes(upload: bool, len: usize) {
 /// Publish PD-private forwarded-byte totals into shared meta. Call with
 /// [`flush_counts`].
 pub fn flush_forward_bytes(meta: usize) {
-    let up = FWD_UPLOAD_BYTES.swap(0, Ordering::Relaxed);
-    let down = FWD_DOWNLOAD_BYTES.swap(0, Ordering::Relaxed);
-    if up != 0 {
-        shared_total(meta, FWD_BYTES_UPLOAD).fetch_add(up, Ordering::Relaxed);
-    }
-    if down != 0 {
-        shared_total(meta, FWD_BYTES_DOWNLOAD).fetch_add(down, Ordering::Relaxed);
+    if !cfg!(test) && option_env!("R5S_SDK_CONFIG") == Some("release") { return; }
+    for (pending, offset) in [(&FWD_UPLOAD_BYTES, FWD_BYTES_UPLOAD), (&FWD_DOWNLOAD_BYTES, FWD_BYTES_DOWNLOAD)] {
+        if pending.load(Ordering::Relaxed) != 0 {
+            shared_total(meta, offset).fetch_add(pending.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
@@ -856,7 +855,11 @@ fn use_growth(meta: usize, partition: usize, allocate: bool) {
 /// Header of a bounded SPSC reference queue in shared memory.
 /// `head` is the producer cursor, `tail` the consumer cursor; both are
 /// wrapping `u32` counters published with release/acquire ordering.
-pub struct RefQueue;
+pub struct RefQueue {
+    base: usize,
+    tail: u32,
+    pending: u32,
+}
 
 pub struct IngressBatch {
     meta: usize,
@@ -1046,16 +1049,36 @@ impl RefQueue {
     }
 
     pub fn peek_at(base: usize, offset: u32) -> Result<Option<Ref>, ()> {
+        Ok(Self::snapshot(base)?.get(offset))
+    }
+
+    fn snapshot(base: usize) -> Result<Self, ()> {
         let tail = rq_tail(base).load(Ordering::Relaxed);
         let head = rq_head(base).load(Ordering::Acquire);
         let pending = head.wrapping_sub(tail);
         if pending > capacity(base) {
             return Err(());
         }
-        if offset >= pending {
-            return Ok(None);
+        Ok(Self { base, tail, pending })
+    }
+
+    pub fn front(base: usize) -> Result<Option<(Self, Ref)>, ()> {
+        let view = Self::snapshot(base)?;
+        Ok(view.get(0).map(|first| (view, first)))
+    }
+
+    pub fn get(&self, offset: u32) -> Option<Ref> {
+        (offset < self.pending).then(|| Self::read_slot(self.base, self.tail.wrapping_add(offset)))
+    }
+
+    // The SPSC consumer releases only entries it saw before inspection.
+    pub fn advance(self, count: u32) -> Result<(), ()> {
+        let tail = rq_tail(self.base);
+        if count == 0 || count > self.pending || tail.load(Ordering::Relaxed) != self.tail {
+            return Err(());
         }
-        Ok(Some(Self::read_slot(base, tail.wrapping_add(offset))))
+        tail.store(self.tail.wrapping_add(count), Ordering::Release);
+        Ok(())
     }
 
     fn read_slot(base: usize, cursor: u32) -> Ref {
@@ -1065,12 +1088,9 @@ impl RefQueue {
 
     /// Pop one reference. Only the SPSC consumer may advance the tail.
     pub fn pop(base: usize) -> Result<Option<Ref>, ()> {
-        let value = Self::peek(base)?;
-        if value.is_some() {
-            let tail = rq_tail(base).load(Ordering::Relaxed);
-            rq_tail(base).store(tail.wrapping_add(1), Ordering::Release);
-        }
-        Ok(value)
+        let Some((view, first)) = Self::front(base)? else { return Ok(None) };
+        view.advance(1)?;
+        Ok(Some(first))
     }
 
     pub fn pop_pair_if(base: usize, compatible: impl FnOnce([Ref; 2]) -> bool) -> Result<Option<[Ref; 2]>, ()> {
@@ -1371,6 +1391,37 @@ pub const fn worker_wan_egress() -> bool {
 
 pub type LanRoute = (u32, [u8; 6], usize, u64);
 pub const LAN_ROUTE_OFFSET: usize = 0x440;
+const LAN_WAKE_BASE: usize = META_BYTES - 256;
+const _: () = assert!(TOKEN_RETIRED + TOKEN_BYTES <= LAN_WAKE_BASE && LAN_WAKE_BASE + 128 <= CACHE_TICKS_OFFSET);
+const LAN_WAITING: u32 = 1;
+const LAN_TX_READY: u32 = 2;
+
+pub fn lan_irq_wait_enabled() -> bool {
+    lan_fast_path() && option_env!("R5S_WORKER_LAN_EGRESS") == Some("1")
+        && option_env!("R5S_B51_MSIX") == Some("1") && option_env!("R5S_GMAC_HYBRID_IRQ") == Some("1")
+}
+
+fn lan_wake(meta: usize, port: usize) -> &'static AtomicU32 {
+    assert!(port < 2);
+    word(meta + LAN_WAKE_BASE, port * 64)
+}
+
+// Publication racing the last empty scan must force either a rescan or a notification.
+pub fn arm_lan_wait(meta: usize, port: usize) -> bool {
+    let state = lan_wake(meta, port);
+    if state.swap(LAN_WAITING, Ordering::AcqRel) == 0 { return true; }
+    state.swap(0, Ordering::AcqRel);
+    false
+}
+
+pub fn finish_lan_wait(meta: usize, port: usize) {
+    lan_wake(meta, port).swap(0, Ordering::AcqRel);
+}
+
+pub fn signal_lan_tx(meta: usize, port: usize) -> bool {
+    lan_wake(meta, port).swap(LAN_TX_READY, Ordering::AcqRel) == LAN_WAITING
+}
+
 pub const fn worker_lan_frames(port: usize, lane: usize) -> usize {
     0x67200000 + (port * WORKER_TX_LANES + lane) * 0x4000
 }
@@ -1593,6 +1644,11 @@ pub fn worker_wan_header(frame: &mut [u8], next_hop: [u8; 6]) -> Option<usize> {
 }
 pub const fn fast_wan_frames(worker: usize) -> usize { 0x66b00000 + worker * 0x4000 }
 pub const fn fast_wan_requests(worker: usize) -> usize { fast_wan_frames(worker) + 0x3100 }
+
+pub fn download_limit(held: &[Option<Ref>; 8], remaining: u32) -> u32 {
+    if held[0].is_none() { return remaining; }
+    remaining.min(held.iter().rev().take_while(|slot| slot.is_none()).count() as u32)
+}
 pub const fn fast_lan_frames(port: usize, worker: usize) -> usize {
     0x66c00000 + (port * 4 + worker) * 0x4000
 }
@@ -1825,7 +1881,9 @@ fn finish_maintenance(counter: usize, t0: u64, ranges: u32) {
         barrier::dma_publish();
     }
     count_n(META_VA, C_CACHE_MAINTENANCE, ranges);
-    count_n(META_VA, counter, ranges);
+    if option_env!("R5S_SDK_CONFIG") != Some("release") {
+        count_n(META_VA, counter, ranges);
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -2311,6 +2369,19 @@ mod tests {
     }
 
     #[test]
+    fn download_burst_respects_capacity_until_retry() {
+        let mut held = [None; 8];
+        assert_eq!(download_limit(&held, 32), 32);
+        held[..6].fill(Some(Ref::new(0, 1)));
+        assert_eq!(download_limit(&held, 8), 2);
+        assert_eq!(download_limit(&held, 1), 1);
+        held[6..].fill(Some(Ref::new(0, 1)));
+        assert_eq!(download_limit(&held, 8), 0);
+        held.fill(None);
+        assert_eq!(download_limit(&held, 8), 8);
+    }
+
+    #[test]
     fn tx_totals_follow_egress_even_when_completion_loses_length() {
         let meta = Meta::new();
         let base = meta.base();
@@ -2321,6 +2392,8 @@ mod tests {
         note_forward_bytes(true, usize::from(r.len));
         complete(base, &Ref::new(r.id(), r.generation())).unwrap();
         note_forward_bytes(false, 60);
+        assert_eq!(forwarded_bytes(base, false), 0);
+        flush_counts(base);
         flush_counts(base);
         assert_eq!(forwarded_bytes(base, true), 1514);
         assert_eq!(forwarded_bytes(base, false), 60);
@@ -2536,6 +2609,47 @@ mod tests {
         ingress.offer(base, pending, true, 2, |_, _| unreachable!());
         drop(ingress);
         assert_eq!(status(meta.base(), pending.id()).0, FREE);
+    }
+
+    #[test]
+    fn lan_sleep_covers_both_sides_of_publication_and_coalesces_wakes() {
+        let memory = [const { AtomicU32::new(0) }; META_BYTES / 4];
+        let meta = memory.as_ptr() as usize;
+        assert!(!signal_lan_tx(meta, 0));
+        assert!(!arm_lan_wait(meta, 0));
+        assert!(arm_lan_wait(meta, 0));
+        assert!(arm_lan_wait(meta, 1));
+        assert!(signal_lan_tx(meta, 0));
+        assert!(!signal_lan_tx(meta, 0));
+        finish_lan_wait(meta, 0);
+        finish_lan_wait(meta, 1);
+        assert!(!signal_lan_tx(meta, 1));
+        assert!(!arm_lan_wait(meta, 1));
+        assert!(arm_lan_wait(meta, 0));
+        assert!(signal_lan_tx(meta, 0));
+    }
+
+    #[test]
+    fn queue_inspection_cannot_consume_a_later_publication() {
+        let memory = [const { AtomicU32::new(0) }; RQ_BYTES / 4];
+        let base = memory.as_ptr() as usize;
+        rq_head(base).store(u32::MAX, Ordering::Relaxed);
+        rq_tail(base).store(u32::MAX, Ordering::Relaxed);
+        let empty = RefQueue::snapshot(base).unwrap();
+        let pair = [Ref::new(4, 50), Ref::new(5, 51)];
+        assert_eq!(RefQueue::push_batch(base, &pair), Ok(true));
+        assert_eq!(empty.get(0), None);
+        assert_eq!(empty.advance(1), Err(()));
+        let (view, first) = RefQueue::front(base).unwrap().unwrap();
+        assert_eq!(first, pair[0]);
+        assert_eq!(view.get(1), Some(pair[1]));
+        let stale = RefQueue::snapshot(base).unwrap();
+        assert_eq!(RefQueue::push_copy(base, || Ok(true)), Ok(true));
+        assert_eq!(view.get(2), None);
+        assert_eq!(view.advance(2), Ok(()));
+        assert_eq!(stale.advance(1), Err(()));
+        assert_eq!(RefQueue::pop(base).unwrap().unwrap().flags, FLAG_COPY);
+        assert!(RefQueue::front(base).unwrap().is_none());
     }
 
     #[test]

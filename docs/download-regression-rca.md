@@ -107,7 +107,7 @@ Use an external test to measure end-to-end goodput.
 | RX descriptor starvation | `rx_unavailable_events` (B51 tally), `mac_errors bit 0x10` |
 | Buffer allocation failure | `C_ALLOC_FAILED`, `C_PORT_ALLOC_FAILED` |
 | NAT worker queue overflow | `C_QUEUE_DROPS`, `WORKER_TX_FULL` |
-| Scheduler budget exhaustion | `WORKER_TX_BUDGET` |
+| GMAC TX service calls reaching their descriptor budget while draining worker traffic | `WORKER_TX_BUDGET` |
 | Packet expiration | `C_DROPPED`, `C_GMAC_STALE`, worker `hold_*` |
 | Cache maintenance | `C_CACHE_MAINTENANCE`, per-op 61–63, ticks at `META_BYTES - 128` |
 | GRO aggregation failures | `C_GRO_INCOMPATIBLE`, `C_GRO_FALLBACK` |
@@ -317,3 +317,219 @@ reason. For APLL, expect four `1992000000` readings from the LAN command
 above. With PVTPLL the serial result is firmware readback only. The LAN
 decoder cannot measure that source. Neither result establishes sustained
 performance or safe operating temperature.
+
+## Flow recovery trial based on the loaded R5S capture
+
+### Evidence and limits
+
+The local image SHA-256 sidecars verified for `out/its-msix-flow-production`
+(`03d9a91056e0`) and `out/armclk-its-msix-debug` (`dc160bcbedd9`).
+The JSON contains no booted image digest. Comparing retained build sources
+against Git places the reference RTL8125, worker, GMAC and pool code at
+`ce90e72` and the later versions at `68887ff`. Both manifests pin the
+same upstream sources. Both kernels enable fastpath, disable signal
+fastpath and enable EL0 cache operations. The release kernel enables
+verification. The debug trial also changes logging, LED policy, DSB
+trimming, cache timing and the boot clock request. The reported fall
+from roughly 500 to 360 Mbps cannot isolate the cause.
+
+The loaded log is `out/armclk-its-msix-debug/r5s-loaded-01.jso`.
+The earlier `speedtest.json` averaged 0.023 Mbps of forwarded upload.
+Keep the two captures separate. These commands reproduce the selected
+windows from the loaded log.
+
+```sh
+log=out/armclk-its-msix-debug/r5s-loaded-01.jso
+python3 scripts/analyze-r5s-speedtest "$log" --start 91 --end 114
+python3 scripts/analyze-r5s-speedtest "$log" --start 116
+```
+
+| Observed window (s) | Finding |
+|---|---|
+| 91.405-113.938 | LAN1 completed 391,346 TX descriptors. The old ZC download counter stayed at zero. No increase in LAN1 queue drops or unavailable events. |
+| 91.909-113.433 | Workers dropped 1,102 download and 921 upload packets. Their sum matches 1,817 NAT rejections, 31 invalid packets and 175 hold overflows. Worker 2 accounted for 148 overflows. |
+| 116.097-119.583 | LAN1 received 82,256 frames. Its combined drop counter grew by 495 and descriptor unavailable events by 40. GMAC reached its TX service budget 7,479 times with no queue-full events, ring stalls or DMA drops. |
+| 116.714-119.075 | Upload packets per worker were 8, 17,044, 20,791 and 24,440. All 29 directional drops in this interval match the NAT reject total. |
+| 116.097-118.558 | A single 81,246,539-byte upload delta implies 264.109 Mbps. The capture stops during upload. Sustained rate and decay remain unknown. |
+
+The worker reasons overlap the directional totals. They do not establish
+TCP loss. The old LAN drop counter also includes stale LAN TX and link-down
+discards. Zero GMAC ring stalls gives no basis to enlarge rings. Keep the
+same GMAC DMA features and worker placement until a full run identifies
+the first constrained queue. Worker 2 shares CPU 2 with LAN1. Check for
+a persistent imbalance across independent connection sets before changing
+flow steering. Preserve existing NAT flow affinity.
+
+### Changes under test
+
+- Fast WAN ingress leaves references queued when a worker fills its eight
+  LAN retry slots. An existing dispatcher check retries held work every
+  millisecond. Other inputs can progress. Watch for upstream WAN queue
+  pressure and extra delay for clients sharing a stalled worker.
+- The active LAN driver now publishes private statistics at its 10 ms
+  link check. The old flush ran only in a different service loop. Debug
+  captures now include sampled worker TX backlog, retired descriptors
+  and `rx_ref_queue_drops`, a subset of the combined LAN counter from
+  failed ingress batch publications. Do not add the two counters.
+- Release builds skip the extra byte and per-operation diagnostic counts.
+  DMA cache ranges, barriers, completion fences, ownership and NAT checks
+  are unchanged by this patch. Both builds use the original flow profile's
+  barrier policy with cache timing disabled.
+- All 58 loaded snapshots showed 816 MHz. The trial now prints the
+  selector and thermal readiness together before deciding. Record the
+  serial log at 1,500,000 baud from power-on. An initial 900,000 uV target
+  would fail the supply check. A thermal readiness value of zero would
+  independently block the request. A verified 1,992 MHz serial readback
+  followed by 816 MHz LAN readings needs a later boot-stage investigation.
+  No recorded serial output was available. Voltage and thermal controls
+  remain unchanged.
+
+### Matched images and board acceptance
+
+Each directory includes `r5s-rtl8125-lan-repair.img`, `tools.tar.gz`
+and `SHA256SUMS`. The two new debug loader payloads are byte-identical.
+Both release images match the original flow production options and kernel
+ELF. The clock experiment is confined to debug U-Boot.
+
+| Directory under `out/` | Image SHA-256 prefix | Purpose |
+|---|---|---|
+| `flow-recovery-production` | `82cc386b2031` | Updated release for speed tests |
+| `flow-control-68887ff-production` | `8d5f3b0db5a4` | Pre-change release with matching options |
+| `flow-recovery-816-debug` | `99b4854bc6c6` | Unmodified boot clock policy |
+| `flow-recovery-debug` | `db07b4f93fdd` | Guarded 1,992 MHz request |
+
+Build into fresh destinations. Use the production command at commit
+`68887ff` in a separate checkout to reproduce the pre-change control.
+
+```sh
+. scripts/env
+export R5S_ZC_USER_CACHE=1
+python3 scripts/build-router-performance h4-msix out/flow-recovery-production
+python3 scripts/build-router-performance h4-msix-debug out/flow-recovery-816-debug
+R5S_ARMCLK_MHZ=1992 python3 scripts/build-router-performance h4-msix-debug out/flow-recovery-debug
+```
+
+On a wired LAN1 client compare the original flow release, the pre-change
+control and the new release. Alternate order across at least three paired
+runs with the same wired WAN server. Use a fresh results directory per run.
+Set `SERVER`, `RESULTS` and `IMAGE_SHA` to the server address, output path
+and tested image digest.
+
+```sh
+python3 scripts/benchmark-router-board "$SERVER" "$RESULTS" --ping "$SERVER" \
+  --label "$IMAGE_SHA" --seconds 60 --case tcp-reverse-1 --case tcp-reverse-4 \
+  --case tcp-1 --case tcp-4
+```
+
+Compare receiver Mbps by direction and stream count, retransmits, ping
+loss, latency and the client's first and last ten one-second intervals.
+Require at least 95% of matched original median download and report the
+remaining gap to 500 Mbps for both directions. Repeat after upload changes.
+
+For debug diagnosis run the same cases individually with `--diagnostics
+10.44.1.1 --queues`. For a separate external speed test start the capture
+below, launch the test within ten seconds and record its phase timestamps.
+Keep an idle tail. Select each loaded window with the analyzer. It uses
+each field's own timestamps, omits absent fields and flags counter resets,
+gaps and short runs. Its 10 Mbps activity threshold filters reverse ACKs
+in these samples. Confirm rates independently at the endpoints.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > r5s-loaded-02.json
+```
+
+No board was attached for this build. Boot, actual clock selection,
+temperature, transfer integrity and the throughput criteria remain open.
+
+## GMAC wakeups after sustained traffic
+
+The reported `flow-recovery-production` run measured 363.05 Mbps down and
+64.35 Mbps up. Its directory contains build artifacts only. These older
+debug captures show a reproducible symptom worth checking on the new image.
+
+| Capture under `out/` | Seconds | GMAC passes/s | Worker notifications/s | LAN1 TX completions/s |
+|---|---:|---:|---:|---:|
+| `its-msix-fix-debug/speedtest.json` | 0.007-2.027 | 1,038 | 13.9 | 16.8 |
+| Same capture after traffic | 40.973-59.004 | 43,789 | 8.2 | 15.5 |
+| `armclk-its-msix-debug/speedtest.json` | 0.007-59.317 | 1,015 | 3.0 | 5.8 |
+| `armclk-its-msix-debug/r5s-loaded-01.jso` | 0.007-85.910 | 42,449 | 15.1 | 86.8 |
+
+The supervisor wakes GMAC once per millisecond. The pass count includes
+software notifications and hardware interrupts. A persistent level on
+GMAC IRQ 59 could repeatedly schedule the driver on CPU 1. The old logs
+cannot identify the source.
+
+`queues.json` reports MAC version `0x3051` and HW_FEATURE0 `0x160171e7`.
+Bit 8 indicates MAC management counters per [FriendlyARM's GMAC4 definitions](https://github.com/friendlyarm/kernel-rockchip/blob/nanopi6-v6.1.y/drivers/net/ethernet/stmicro/stmmac/dwmac4.h).
+The [GMAC4 counter base](https://github.com/friendlyarm/kernel-rockchip/blob/nanopi6-v6.1.y/drivers/net/ethernet/stmicro/stmmac/mmc.h)
+and [counter interrupt masks](https://github.com/friendlyarm/kernel-rockchip/blob/nanopi6-v6.1.y/drivers/net/ethernet/stmicro/stmmac/mmc_core.c)
+are separate from the DMA completion registers. On supported hybrid IRQ
+devices with this feature, startup now masks the unused RX, TX and RX IPC
+statistics interrupts at `0x70c`, `0x710` and `0x800` after each reset.
+The change leaves counter collection, completion interrupts, DMA ordering,
+MSI-X, ITS and clock policy intact.
+
+Compare `out/gmac-irq-production` with `out/flow-recovery-production`
+under the same test conditions. Boot `out/gmac-irq-debug` separately for
+diagnosis. Capture 15 seconds idle, repeat the transfer on the same boot
+until at least 2 GiB have passed in each direction, then leave 15 seconds
+idle. Extend the capture if necessary. Adjust the final window to match.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > gmac-irq.json
+python3 scripts/analyze-r5s-speedtest gmac-irq.json --end 15
+python3 scripts/analyze-r5s-speedtest gmac-irq.json --start 225
+```
+
+Compare `wan.worker_tx.wake_passes`, `wan.irq_deliveries` and
+`wan.irq_without_dma` per second. The last two count channel 14 deliveries
+and the subset with neither TX nor RX completion visible at entry.
+Coalescing and prior software service can leave an occasional empty IRQ.
+Look for persistent excess deliveries after traffic stops. If passes stay
+high while hardware deliveries stay low, trace software notifications.
+If both return to baseline and speed still falls, the IRQ change alone
+does not explain the regression.
+
+## Queue inspection after 373.10 Mbps down and 173.92 Mbps up
+
+The reported `gmac-irq-production` run still falls short of the earlier
+download result. The two production reports alone cannot isolate the
+effect of the interrupt masks. Neither includes a corresponding IRQ trace.
+
+The `ce90e723b306b02e15b1f72e7dc4ea2ea5036c0c` rebuild, original
+`its-msix-flow-production` and `gmac-irq-production` have matching
+optimization options and the same seL4 ELF. The old build already contains
+LSE instructions. The rebuild embeds different source paths and has a
+different image digest. Keep the original as the historical control.
+
+RTL8125 TX previously inspected a queue for TSO flags and then polled
+it again to dequeue. A group arriving between an empty inspection and
+the second poll could bypass the group checks. This race also exists in
+the older source, so it cannot by itself explain a regression since that
+commit. With 20 worker lanes, a quiet scan of the worker TX queue used
+40 producer cursor reads. It now uses 20.
+
+The drivers and workers now inspect the entries covered by one acquire
+load of the producer cursor. The consumer checks that its tail is still
+current and releases only the entries it inspected. A two-packet worker
+burst needs one tail publication instead of two. DMA completion still
+controls buffer reuse. No changes to cache maintenance or scheduling.
+
+| Directory under `out/` | Purpose |
+|---|---|
+| `ce90e723-production` | Rebuilt historical reference for comparison only |
+| `gmac-irq-production` | Immediate control for the queue change |
+| `queue-snapshot-production` | Candidate for the same wired test |
+| `queue-snapshot-debug` | Capture IRQs, per-worker drops and descriptor counts |
+
+In a single-threaded x86-64 host microbenchmark, median push, inspect
+and dequeue time fell from 9.55 to 6.77 ns for one reference and from
+14.17 to 8.41 ns for a pair. Each case ran 31 times with 500,000 iterations,
+alternating order against the old queue code. These figures exclude
+inter-core contention, NIC work and NAT. Board throughput remains open.
+
+```sh
+. scripts/env
+R5S_ZC_USER_CACHE=1 python3 scripts/build-router-performance h4-msix out/queue-snapshot-production
+R5S_ZC_USER_CACHE=1 python3 scripts/build-router-performance h4-msix-debug out/queue-snapshot-debug
+```

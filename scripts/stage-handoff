@@ -36,7 +36,8 @@ def stage(directory: Path) -> dict:
     if not TOOLS.is_file():
         raise SystemExit(f'missing {TOOLS}')
     # The published client predates the board's MSI-X status fields.
-    client = ('scripts/read-b51-udp', 'scripts/b51_status.py')
+    client = ('scripts/read-b51-udp', 'scripts/b51_status.py', 'scripts/analyze-r5s-speedtest',
+              'scripts/benchmark-router-board')
     if directory == TOOLS.parent.resolve():
         raise SystemExit('cannot stage over the published tool archive')
     with tempfile.TemporaryDirectory(dir=directory) as tmp:

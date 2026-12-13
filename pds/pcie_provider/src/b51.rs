@@ -1270,6 +1270,7 @@ struct RxStats {
     frames: u32,
     bytes: u32,
     rejected: u32,
+    ref_queue_drops: u32,
 }
 
 #[cfg(feature = "lan-port")]
@@ -1289,6 +1290,12 @@ impl Drop for RxStats {
             crate::status(33).fetch_add(self.frames, Relaxed);
             crate::status(34).fetch_add(self.bytes, Relaxed);
         }
+        if self.ref_queue_drops != 0 {
+            crate::status(41).fetch_add(self.ref_queue_drops, Relaxed);
+            if option_env!("R5S_SDK_CONFIG") == Some("debug") || cfg!(test) {
+                crate::status(292).fetch_add(self.ref_queue_drops, Relaxed);
+            }
+        }
         let consumed = self.frames + self.rejected;
         if consumed != 0 {
             crate::status(35).fetch_add(consumed, Relaxed);
@@ -1301,16 +1308,17 @@ impl Drop for RxStats {
 #[test]
 fn rx_batch_preserves_frame_byte_and_rejection_counts() {
     use core::sync::atomic::Ordering::Relaxed;
-    let snapshot = || [33, 34, 35, 43].map(|index| crate::status(index).load(Relaxed));
+    let snapshot = || [33, 34, 35, 43, 41, 292].map(|index| crate::status(index).load(Relaxed));
     let before = snapshot();
     {
         let mut stats = RxStats::default();
         for _ in 0..64 { stats.received(1514); }
         stats.rejected += 1;
+        stats.ref_queue_drops += 2;
         assert_eq!(snapshot(), before);
     }
     let after = snapshot();
-    assert_eq!(core::array::from_fn(|i| after[i].wrapping_sub(before[i])), [64, 64*1514, 65, 65]);
+    assert_eq!(core::array::from_fn(|i| after[i].wrapping_sub(before[i])), [64, 64*1514, 65, 65, 2, 2]);
 }
 
 #[cfg(feature = "lan-port")]
@@ -1388,6 +1396,10 @@ fn serve<I: Registers>(
     #[cfg(not(test))]
     let mut next_irq_poll = 0;
     #[cfg(not(test))]
+    let mut wake_badge = None;
+    #[cfg(all(feature = "zc", not(test)))]
+    let mut poll_until = 0;
+    #[cfg(not(test))]
     let mut rx_since_poll = 0u32;
     #[cfg(not(test))]
     if vectors != 0 {
@@ -1401,12 +1413,13 @@ fn serve<I: Registers>(
         #[cfg(test)]
         let sample_irq = true;
         #[cfg(not(test))]
-        if vectors != 0 && sample_irq {
-            // A blocking wait would strand software TX and link checks on a quiet LAN.
-            // Poll descriptors continuously, amortize IRQ acknowledgements under load.
-            next_irq_poll = clock + 24 * irq_interval_us(rx_since_poll);
-            rx_since_poll = 0;
-            let (_, badge) = sel4::cap::Endpoint::from_bits(1).nb_recv(sel4::cap::Reply::from_bits(4));
+        if vectors != 0 && (sample_irq || wake_badge.is_some()) {
+            if sample_irq {
+                next_irq_poll = clock + 24 * irq_interval_us(rx_since_poll);
+                rx_since_poll = 0;
+            }
+            let badge = wake_badge.take().unwrap_or_else(||
+                sel4::cap::Endpoint::from_bits(1).nb_recv(sel4::cap::Reply::from_bits(4)).1);
             for (id, bits) in [(17, vectors & 0xffff), (18, vectors & !0xffff)] {
                 if badge & (1 << id) != 0 {
                     let regs = dma.registers();
@@ -1418,6 +1431,8 @@ fn serve<I: Registers>(
             }
         }
         if now >= sample_at {
+            #[cfg(feature = "zc")]
+            zc::flush_counts(zc::META_VA);
             phy = dma.registers().read16(BAR + 0x6c).map_err(|_| 171u32)?;
             status(6).store(phy.into(), Relaxed);
             status(32).store(u32::from(phy & 2 != 0), Release);
@@ -1544,69 +1559,69 @@ fn serve<I: Registers>(
                                     continue;
                                 }
                                 let refs = if source == 0 {queue} else {zc::worker_lan_refs(LAN_PORT, source - 1)};
+                                let Some((view, head)) = RefQueue::front(refs).map_err(|_| 171u32)? else {
+                                    ready &= !bit;
+                                    continue;
+                                };
                                 #[cfg(feature = "tso")]
                                 {
-                                    if let Some(head) = RefQueue::peek(refs).map_err(|_| 171u32)? {
-                                        let flags = head.flags & crate::tso::FLAG_TSO_MASK;
-                                        if flags != 0 {
-                                            let count = (flags == crate::tso::FLAG_TSO_FIRST)
-                                                .then(|| crate::tso::queued_group(refs, head)).flatten();
-                                            let Some(group) = count else {
-                                                RefQueue::pop(refs).map_err(|_| 171u32)?;
-                                                let _ = zc::reject(zc::META_VA, &head);
-                                                if source!=0 {
-                                                    zc::retire_worker_lan_tx(refs);
-                                                    zc::retire_lan_token(zc::META_VA, zc::direct_lan_token(&head));
-                                                }
-                                                tso.invalid = tso.invalid.saturating_add(1);
-                                                busy = true;
-                                                continue;
-                                            };
-                                            let software = head.flags & crate::tso::FLAG_TSO_GRO != 0
-                                                && option_env!("R5S_GRO_TSO") != Some("1");
-                                            let needed = if software {1} else {group.fragments} as usize;
-                                            if SLOTS - 1 - dma.tx_inflight() < needed
-                                                || (!software && tso.pending.iter().all(Option::is_some))
-                                            {
-                                                ready &= !bit;
-                                                continue;
-                                            }
+                                    let flags = head.flags & crate::tso::FLAG_TSO_MASK;
+                                    if flags != 0 {
+                                        let count = (flags == crate::tso::FLAG_TSO_FIRST)
+                                            .then(|| crate::tso::queued_group(&view, head)).flatten();
+                                        let Some(group) = count else {
+                                            view.advance(1).map_err(|_| 171u32)?;
+                                            let _ = zc::reject(zc::META_VA, &head);
                                             if source!=0 {
-                                                let valid=(0..group.fragments).all(|index|
-                                                    RefQueue::peek_at(refs,index).ok().flatten().is_some_and(|r|
-                                                        zc::status(zc::META_VA,r.id())==(zc::CPU,r.generation())));
-                                                let frame=unsafe {core::slice::from_raw_parts(
-                                                    (zc::POOL_VA+head.id() as usize*zc::BUFFER) as *const u8,head.len as usize)};
-                                                if !valid || !zc::worker_lan_tx_valid(zc::FAST_WAN_CONTROL,frame,LAN_PORT,head.epoch,now) {
-                                                    for _ in 0..group.fragments {
-                                                        let r=RefQueue::pop(refs).map_err(|_| 171u32)?.ok_or(171u32)?;
-                                                        let _=zc::reject(zc::META_VA,&r);
-                                                        zc::retire_worker_lan_tx(refs);
-                                                        zc::retire_lan_token(zc::META_VA, zc::direct_lan_token(&r));
-                                                    }
-                                                    busy=true;
-                                                    continue;
-                                                }
-                                                tso.direct=refs | group.fragments as usize
-                                                    | ((zc::direct_lan_token(&head) as usize) << 32);
-                                                tso.direct_epoch=head.epoch;
+                                                zc::retire_worker_lan_tx(refs);
+                                                zc::retire_lan_token(zc::META_VA, zc::direct_lan_token(&head));
                                             }
-                                            tso.source=source;
-                                            let first=RefQueue::pop(refs).map_err(|_| 171u32)?.ok_or(171u32)?;
-                                            tso_group(&mut tso,dma,ring,refs,first,submitted_at,now)?;
-                                            if tso.direct!=0 {retire_direct_tso(core::mem::take(&mut tso.direct));}
-                                            *next_tx_source=(source+1)%sources;
-                                            busy=true;
-                                            continue 'tx;
+                                            tso.invalid = tso.invalid.saturating_add(1);
+                                            busy = true;
+                                            continue;
+                                        };
+                                        let software = head.flags & crate::tso::FLAG_TSO_GRO != 0
+                                            && option_env!("R5S_GRO_TSO") != Some("1");
+                                        let needed = if software {1} else {group.fragments} as usize;
+                                        if SLOTS - 1 - dma.tx_inflight() < needed
+                                            || (!software && tso.pending.iter().all(Option::is_some))
+                                        {
+                                            ready &= !bit;
+                                            continue;
                                         }
+                                        if source!=0 {
+                                            let valid=(0..group.fragments).all(|index|
+                                                view.get(index).is_some_and(|r|
+                                                    zc::status(zc::META_VA,r.id())==(zc::CPU,r.generation())));
+                                            let frame=unsafe {core::slice::from_raw_parts(
+                                                (zc::POOL_VA+head.id() as usize*zc::BUFFER) as *const u8,head.len as usize)};
+                                            if !valid || !zc::worker_lan_tx_valid(zc::FAST_WAN_CONTROL,frame,LAN_PORT,head.epoch,now) {
+                                                for _ in 0..group.fragments {
+                                                    let r=RefQueue::pop(refs).map_err(|_| 171u32)?.ok_or(171u32)?;
+                                                    let _=zc::reject(zc::META_VA,&r);
+                                                    zc::retire_worker_lan_tx(refs);
+                                                    zc::retire_lan_token(zc::META_VA, zc::direct_lan_token(&r));
+                                                }
+                                                busy=true;
+                                                continue;
+                                            }
+                                            tso.direct=refs | group.fragments as usize
+                                                | ((zc::direct_lan_token(&head) as usize) << 32);
+                                            tso.direct_epoch=head.epoch;
+                                        }
+                                        tso.source=source;
+                                        view.advance(1).map_err(|_| 171u32)?;
+                                        tso_group(&mut tso,dma,ring,refs,head,submitted_at,now)?;
+                                        if tso.direct!=0 {retire_direct_tso(core::mem::take(&mut tso.direct));}
+                                        *next_tx_source=(source+1)%sources;
+                                        busy=true;
+                                        continue 'tx;
                                     }
                                 }
-                                if let Some(record) = RefQueue::pop(refs).map_err(|_| 171u32)? {
-                                    candidate = Some((source, record));
-                                    *next_tx_source = (source + 1) % sources;
-                                    break;
-                                }
-                                ready &= !bit;
+                                view.advance(1).map_err(|_| 171u32)?;
+                                candidate = Some((source, head));
+                                *next_tx_source = (source + 1) % sources;
+                                break;
                             }
                             let Some((source,r)) = candidate else { break };
                             let direct_refs = if source == 0 {0} else {zc::worker_lan_refs(LAN_PORT, source - 1)};
@@ -1769,7 +1784,7 @@ fn serve<I: Registers>(
                     #[cfg(feature = "rx-gro")]
                     {
                         let drops = ingress.flush_expired(|| ticks() / 24);
-                        if drops != 0 { status(41).fetch_add(drops, Relaxed); }
+                        stats.ref_queue_drops += drops;
                     }
                     let queue_id = if RX_QUEUES == 1 { 0 } else {
                         let mut found = None;
@@ -1842,7 +1857,7 @@ fn serve<I: Registers>(
                                                 ingress.offer_pinned_pool(queue, r, first, ticks() / 24, Some(pin),
                                                     |a, b| crate::tso::gro_pair(a, b).is_some())
                                             };
-                                            if drops != 0 { status(41).fetch_add(drops, Relaxed); }
+                                            stats.ref_queue_drops += drops;
                                             true
                                         }
                                         #[cfg(not(feature = "rx-gro"))]
@@ -1852,7 +1867,7 @@ fn serve<I: Registers>(
                                     #[cfg(feature = "rx-gro")]
                                     {
                                         let drops = ingress.flush();
-                                        if drops != 0 { status(41).fetch_add(drops, Relaxed); }
+                                        stats.ref_queue_drops += drops;
                                     }
                                     let queue = zc::link_queue(zc::LINKS_VA,
                                         if LAN_PORT == 0 { zc::Q_LAN1_RX } else { zc::Q_LAN2_RX });
@@ -1936,7 +1951,7 @@ fn serve<I: Registers>(
                             #[cfg(feature = "rx-gro")]
                             {
                                 let drops = ingress.flush();
-                                if drops != 0 { status(41).fetch_add(drops, Relaxed); }
+                                stats.ref_queue_drops += drops;
                             }
                             if RX_QUEUES > 1 { status(280 + queue_id).fetch_add(1, Relaxed); }
                             stats.received(length);
@@ -1993,7 +2008,7 @@ fn serve<I: Registers>(
                 #[cfg(feature = "rx-gro")]
                 {
                     let drops = ingress.flush();
-                    if drops != 0 { status(41).fetch_add(drops, Relaxed); }
+                    stats.ref_queue_drops += drops;
                 }
                 #[cfg(not(test))]
                 if vectors != 0 { rx_since_poll = rx_since_poll.saturating_add(stats.frames); }
@@ -2023,6 +2038,23 @@ fn serve<I: Registers>(
         }
         #[cfg(feature = "tso")]
         tso_publish(&tso);
+        #[cfg(all(feature = "zc", not(test)))]
+        if vectors != 0 && phy & 2 != 0 && zc::lan_irq_wait_enabled() {
+            // MCS yield forfeits the remaining budget, even if a packet arrives immediately.
+            if busy {
+                poll_until = clock + 24 * irq_interval_us(0);
+            } else if clock >= poll_until && zc::arm_lan_wait(zc::META_VA, LAN_PORT) {
+                status(293).store(1, Release);
+                let (_, badge) = sel4::cap::Endpoint::from_bits(1).recv(sel4::cap::Reply::from_bits(4));
+                status(293).store(0, Release);
+                zc::finish_lan_wait(zc::META_VA, LAN_PORT);
+                if option_env!("R5S_SDK_CONFIG") == Some("debug") && badge & ((3 << 17) | (15 << 10)) != 0 {
+                    status(294).fetch_add(1, Relaxed);
+                }
+                wake_badge = Some(badge);
+            }
+            continue;
+        }
         if !busy { sel4::r#yield(); }
     })();
     #[cfg(feature = "zc")]

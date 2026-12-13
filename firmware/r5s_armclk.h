@@ -107,21 +107,26 @@ int r5s_armclk_trial(void)
     struct udevice *dev;
     struct rk3568_clk_priv *priv;
     int uv;
+    bool thermal;
 
-    if (uclass_get_device_by_driver(UCLASS_CLK, DM_DRIVER_GET(rockchip_rk3568_cru), &dev))
+    if (uclass_get_device_by_driver(UCLASS_CLK, DM_DRIVER_GET(rockchip_rk3568_cru), &dev)) {
+        puts("R5S ARMCLK unchanged: CRU unavailable\n");
         return 0;
+    }
     priv = dev_get_priv(dev);
     if (!r5s_armclk_at(priv->cru, 816)) {
         puts("R5S ARMCLK unchanged: expected 816 MHz from APLL\n");
         return 0;
     }
     uv = r5s_cpu_uv();
-    printf("R5S ARMCLK 816 MHz, VDD_CPU selector %d uV\n", uv);
+    thermal = r5s_thermal_ready(priv->cru);
+    printf("R5S ARMCLK initial=816 MHz target=%d MHz selector_uv=%d thermal_ready=%d\n",
+           R5S_ARMCLK_MHZ, uv, thermal);
     if (uv < R5S_MIN_CPU_UV || uv > 1150000) {
         puts("R5S ARMCLK unchanged: supply check failed\n");
         return 0;
     }
-    if (!r5s_thermal_ready(priv->cru)) {
+    if (!thermal) {
         puts("R5S ARMCLK unchanged: thermal check failed\n");
         return 0;
     }
@@ -144,8 +149,10 @@ int r5s_armclk_trial(void)
 #endif
     if (!r5s_set_checked(priv, R5S_ARMCLK_MHZ) || !r5s_thermal_ready(priv->cru) ||
         r5s_cpu_uv() != uv) {
-        if (!r5s_set_checked(priv, 816))
+        if (!r5s_set_checked(priv, 816)) {
+            puts("R5S ARMCLK rollback unverified: stopping handoff\n");
             return -EIO;
+        }
         puts("R5S ARMCLK restored to 816 MHz\n");
         return 0;
     }

@@ -13,6 +13,43 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class WanStatusClient(unittest.TestCase):
+    def test_lan_event_wakes_do_not_alias_gmac_tx_peaks(self):
+        words = [0] * 360
+        words[7], words[25], words[26] = 6, 12, 3
+        words[358:360] = [17, 29]
+        self.assertNotIn("event_wakes", client["describe"](words)["lan1"])
+        words[334] = 3 << 18
+        report = client["describe"](words)
+        self.assertEqual([report[p]["event_wakes"] for p in ("lan1", "lan2")], [17, 29])
+        words[25], words[358] = 13, 1 << 31
+        self.assertNotIn("event_wakes", client["describe"](words + [0] * 4)["lan1"])
+
+    def test_gmac_irq_diagnostics_only_in_tagged_schema_12(self):
+        words = [0] * 360
+        words[0], words[6], words[7], words[25], words[26] = 256, 1 << 27, 6, 12, 3
+        self.assertNotIn("irq_deliveries", client["describe"](words)["wan"])
+        words[325:328] = [0x49525131, 71, 8]
+        wan = client["describe"](words)["wan"]
+        self.assertTrue(wan["mmc_present"])
+        self.assertEqual((wan["irq_deliveries"], wan["irq_without_dma"]), (71, 8))
+        words[25], words[358] = 13, 1 << 31
+        wan = client["describe"](words + [0] * 4)["wan"]
+        self.assertNotIn("irq_deliveries", wan)
+        self.assertEqual(wan["tx_stale_revision"], 71)
+
+    def test_reference_queue_drops_do_not_alias_gro(self):
+        for size, version in ((360, 12), (364, 13)):
+            words = [0] * size
+            words[7], words[25], words[26] = 6, version, 3
+            words[333:336] = [23, (3 << 16) | 256, 42]
+            report = client["describe"](words)
+            self.assertEqual(report["lan1"]["rx_ref_queue_drops"], 23)
+            self.assertEqual(report["lan2"]["rx_ref_queue_drops"], 42)
+            words[334] = 259
+            report = client["describe"](words)
+            self.assertNotIn("rx_ref_queue_drops", report["lan1"])
+            self.assertEqual(report["gro"]["worker_pairs_published"], 23)
+
     def test_worker_msix_notifications(self):
         words = [0] * 352
         words[7], words[25], words[26] = 6, 14, 3

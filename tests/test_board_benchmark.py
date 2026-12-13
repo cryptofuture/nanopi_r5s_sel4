@@ -30,7 +30,7 @@ if "--queues" in sys.argv:
     print(json.dumps({"state": "live", "zc": {"cache_maintenance": calls},
                    "wan": {"rx_channel_retired_descriptors": [sample, other], "tx_age_corrected": sample * 4,
                            "worker_tx": {"budget_hits": sample, "ring_stalls": other}},
-         "lan1": {"tx_queue_retired_descriptors": [sample * 3, sample * 5],
+                   "lan1": {"tx_queue_retired_descriptors": [sample * 3, sample * 5], "rx_ref_queue_drops": sample,
                   "rss": {"packets_per_queue": [sample * 7, sample * 9]}}}))
 else:
     assert "--lan-tx" in sys.argv
@@ -40,6 +40,10 @@ else:
 assert sys.argv[sys.argv.index("-p") + 1] == "5202"
 assert sys.argv[sys.argv.index("-B") + 1] == "192.0.2.3"
 time.sleep(1.2)
+if "--bidir" not in sys.argv:
+    print(json.dumps({"intervals": [{"sum": {"seconds": 1, "bytes": n}} for n in [200]*10+[100]*10],
+                      "end": {"sum_received": {"bits_per_second": 1200}}}))
+    sys.exit()
 print(json.dumps({"end": {
     "sum_sent": {"retransmits": 2}, "sum_received": {"bits_per_second": 100},
     "sum_sent_bidir_reverse": {"retransmits": 3},
@@ -64,6 +68,7 @@ print(json.dumps({"end": {
             self.assertEqual(case["iperf"]["client_to_server"]["tcp_retransmits"], 2)
             self.assertEqual(case["iperf"]["server_to_client"]["receiver_bps"], 200)
             self.assertEqual(case["gateway"]["p50_ms"], 0.125)
+            self.assertGreater(case["ended_unix"], case["started_unix"])
             self.assertEqual(case["status_after_exit_code"], 0)
             self.assertTrue(case["diagnostics_complete"])
             self.assertEqual(len(case["loaded_status"]), 1)
@@ -81,7 +86,8 @@ print(json.dumps({"end": {
                 "wan": {"rx_channel_retired_descriptors": [2, None], "tx_age_corrected": [8],
                         "worker_tx_budget_hits": [2], "worker_tx_ring_stalls": [None]},
                 "zc": {"cache_maintenance": [None]},
-                "lan1": {"tx_queue_retired_descriptors": [6, 10], "rx_queue_packets": [14, 18]},
+                "lan1": {"tx_queue_retired_descriptors": [6, 10], "rx_queue_packets": [14, 18],
+                         "rx_ref_queue_drops": [2]},
             })
             self.assertEqual(case["queue_counter_samples"], ["tcp-bidir-status-before.json", "tcp-bidir-status.json"])
             output = working / "complete-queue-results"
@@ -91,3 +97,11 @@ print(json.dumps({"end": {
             self.assertTrue(case["diagnostics_complete"])
             self.assertEqual(case["queue_counter_deltas"]["wan"]["rx_channel_retired_descriptors"], [2, 0])
             self.assertEqual(case["queue_counter_deltas"]["zc"]["cache_maintenance"], [22])
+            output = working / "reverse"
+            command[3] = output
+            command[command.index("tcp-bidir")] = "tcp-reverse-1"
+            subprocess.run(command, env=env, check=True, timeout=10)
+            case = json.loads((output / "summary.json").read_text())["cases"]["tcp-reverse-1"]
+            metrics = case["iperf"]["server_to_client"]
+            self.assertEqual(metrics["client_first_10s_bps"], 1600)
+            self.assertEqual(metrics["client_last_10s_bps"], 800)

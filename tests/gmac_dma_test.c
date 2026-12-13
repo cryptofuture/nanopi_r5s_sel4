@@ -153,12 +153,27 @@ int main(void) {
  dma_irq_end();
  assert(regs[0x1134/4]==irq_mask && regs[0x1160/4]==(irq_mask|2));
  assert(dma_allowed(0,0x1160,1) && !dma_allowed(0,0x1160,2));
+ assert(!(regs[0x70c/4]|regs[0x710/4]|regs[0x800/4]));
  assert(dma_stop()==0 && regs[0x1134/4]==0);
+ regs[0x11c/4]=1u<<8;
  regs[0x110/4]=0x41;
  assert(dma_start()==0);
  dma_irq_end();
  assert(regs[0x1134/4]==0 && !(first->word[3]&(1u<<30)));
+ assert(!(regs[0x70c/4]|regs[0x710/4]|regs[0x800/4]));
  assert(dma_stop()==0);
+ for (unsigned i=0;i<2;i++) {
+  regs[0x110/4]=i ? 0x51 : 0x42;
+  regs[0x11c/4]=i ? 0x160171e7 : 1u<<8;
+  regs[0x70c/4]=regs[0x710/4]=regs[0x800/4]=0;
+  assert(dma_start()==0);
+  assert(regs[0x70c/4]==UINT32_MAX && regs[0x710/4]==UINT32_MAX && regs[0x800/4]==UINT32_MAX);
+  assert(!regs[0x700/4] && !dma_allowed(0,0x70c,UINT32_MAX));
+  dma_irq_end();
+  assert(regs[0x1134/4]==irq_mask);
+  assert(dma_stop()==0);
+ }
+ regs[0x11c/4]=0;
  regs[0x110/4]=0x51;
  regs[0]=1u<<13;assert(dma_start()==0);
 #endif

@@ -256,6 +256,9 @@ def describe_network(words):
             report.setdefault("gro", {})["worker_pairs_published"] = words[333]
         if words[334] & 2:
             report.setdefault("gro", {})["driver_pairs_published"] = words[335]
+        for port, name in enumerate(("lan1", "lan2")):
+            if words[334] & (1 << (16 + port)) and report[name] is not None:
+                report[name]["rx_ref_queue_drops"] = words[333 + 2 * port]
     if len(words) >= 304 and (words[25] == 7 or (words[25] in (8, 9, 10, 11) and any(words[268:304]))):
         def tso(block):
             (requests, hw_frames, hw_segments, fb_frames, fb_segments,
@@ -323,8 +326,9 @@ def describe(words):
     if len(words) == 364 and words[25] == 13:
         legacy = list(words[:360])
         legacy[25] = 12
-        # Schema 13 uses the ARMCLK and descriptor slots for byte and cache counters.
-        legacy[328:332] = [0] * 4
+        # Schema 13 reuses the interrupt and clock slots for TX and byte counters.
+        legacy[325:332] = [0] * 7
+        legacy[334] &= ~(3 << 18)
         report = describe(legacy)
         report["wan"].pop("tx_channel_retired_descriptors", None)
         report["wan"].pop("rx_channel_retired_descriptors", None)
@@ -386,12 +390,17 @@ def describe(words):
         report = describe_network(legacy)
         report["words"] = [f"{v:08x}" for v in words]
         report["version"] = 12
+        if words[325] == 0x49525131 and words[6] & (1 << 27):
+            report["wan"].update(irq_deliveries=words[326], irq_without_dma=words[327],
+                                 mmc_present=bool(words[0] & (1 << 8)))
         if words[322] == 0x4c524e31:
             report["wan"]["learning_submitted"] = words[323]
             report["wan"]["learning_upload_drops"] = words[324]
-        for port in ("lan1", "lan2"):
+        for index, port in enumerate(("lan1", "lan2")):
             lan = report[port]
             if lan is not None:
+                if words[334] & (1 << (18 + index)):
+                    lan["event_wakes"] = words[358 + index]
                 lan["mac_error_bits"] = f"0x{lan['mac_errors']:08x}"
                 lan["rx_descriptor_unavailable_seen"] = bool(lan["mac_errors"] & 0x10)
         if words[320] == 0x43534d31:

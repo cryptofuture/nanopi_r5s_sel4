@@ -153,6 +153,16 @@ pub fn read(port_mask: u32, logical: bool) -> Option<[u32; WORDS]> {
             *out = read(0x40002000, index);
         }
         words[334] |= (read(0x40002000, 196) & 31) << 8;
+        #[cfg(not(feature = "sched-stats"))]
+        if option_env!("R5S_SDK_CONFIG") == Some("debug") && option_env!("R5S_DRIVER_GRO") == Some("1")
+            && option_env!("R5S_LAN_FAST_PATH") == Some("1") {
+            for port in 0..2 {
+                if port_mask & (1 << port) != 0 {
+                    words[333 + 2 * port] = read(0x41000000 + port * 0x100000, 292);
+                    words[334] |= 1 << (16 + port);
+                }
+            }
+        }
     }
     #[cfg(feature = "lan-tx-stats")]
     for (i, word) in words[354..358].iter_mut().enumerate() {
