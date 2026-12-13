@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +14,35 @@ from trace_profile import PROFILES, validate_trace_manifest
 
 
 class HandoffControlTests(unittest.TestCase):
+    def test_armclk_trial_rejects_release_and_unqualified_rates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "image"
+            for rate, sdk, error in [("1104", "release", "ARMCLK trial requires"),
+                                     ("1992", "release", "ARMCLK trial requires"),
+                                     ("1992", "benchmark", "ARMCLK trial requires"),
+                                     ("2000", "debug", "Invalid R5S_ARMCLK_MHZ")]:
+                env = {k:v for k,v in os.environ.items() if not k.startswith("R5S_")}
+                env.update(R5S_ARMCLK_MHZ=rate, R5S_SDK_CONFIG=sdk, R5S_LAN_B51_UDP="1",
+                           R5S_DUAL_LAN_STAGE="dual-lan-router", R5S_ROUTER_SCHEDULE="wan-throughput-isolated")
+                result = subprocess.run([sys.executable, ROOT / "scripts/build-lan1-layout", output,
+                                         "--repair=both"], env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_armclk_trial_requires_power_and_thermal_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "linux").mkdir()
+            (work / "dm").mkdir()
+            for name in ("i2c.h", "misc.h", "linux/delay.h", "dm/root.h"):
+                (work / name).touch()
+            for rate in (1104, 1992):
+                subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", temporary,
+                                f"-DR5S_ARMCLK_MHZ={rate}", str(ROOT / "tests/r5s_armclk_test.c"),
+                                "-o", str(work / "clock")], check=True)
+                subprocess.run([work / "clock"], check=True, timeout=5, stdout=subprocess.DEVNULL)
+
     def test_real_uboot_control_flow_errors_and_preflight_stop(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)

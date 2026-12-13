@@ -217,3 +217,103 @@ clock and descriptor samples. Worker and MSI-X samples remain interleaved.
 Schema 13 reuses the CPU rate and several descriptor fields. Reading them
 as both produced false hardware telemetry. Use `--scheduler` for a single
 clock snapshot. PMU cycle measurements still require a benchmark build.
+
+## Guarded ARMCLK experiment
+
+`h4-armclk-debug` uses the `flow-cache-debug` settings. It requests one
+CPU rate change during U-Boot proper after the loader digest check. The
+trial does not change the regulator settings, thermal setup, seL4
+capabilities, TPL, SPL or network scheduling. The generated loader and
+early boot binaries matched the baseline byte for byte in the local build.
+Production and benchmark builds reject the option.
+
+The next [RK3568 operating point](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3568.dtsi)
+above 816 MHz is 1,104 MHz. Both are in the
+[pinned U-Boot CPU rate table](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/clk/rockchip/clk_rk3568.c).
+The 1,992 MHz operating point requires 1.15 V and is absent from that
+U-Boot table. This trial never requests it.
+
+The checks in `firmware/r5s_armclk.h` require an integer locked APLL at
+816 MHz with no core division. Two reads of the enabled TCS4525 run
+selector must agree and indicate 900,000 to 1,150,000 microvolts. This
+uses the [R5S supply and suspend selector](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dtsi)
+and [Linux regulator encoding](https://github.com/torvalds/linux/blob/master/drivers/regulator/fan53555.c).
+The selector reports the programmed target. It cannot measure the rail.
+
+The CPU temperature channel must already be running with active-low
+hardware shutdown routed to GPIO0_A1. The trial accepts a starting sample
+of 0 to 70 C and a shutdown threshold of 85 to 95 C using the
+[RK3568 thermal conversion table](https://github.com/torvalds/linux/blob/master/drivers/thermal/rockchip_thermal.c).
+A missing prerequisite leaves the existing clock in place. This includes
+boards on which early firmware never initialized TSADC. The trial bounds
+the PLL lock wait during the change and rollback. Failed readback or
+post-change checks trigger a return to 816 MHz. Unverified rollback stops
+the handoff.
+
+### Board check
+
+Use a spare SD card and retain the original card for rollback. The
+trial has no runtime thermal governor. Monitor temperature independently
+and stop on abnormal heating, instability or data errors. Register checks
+cannot verify physical shutdown wiring or stability under load.
+
+```sh
+. scripts/env
+python3 scripts/build-router-performance h4-armclk-debug out/armclk-debug
+```
+
+For the existing build, the flash image is in `out/armclk-debug`. On a
+LAN client, run this once with the baseline and once with the trial.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --scheduler --timeout 5
+```
+
+Check `platform_clocks.armclk_hz` for four values of `1104000000`. Four
+`816000000` readings mean the higher rate is inactive. Null readings are
+inconclusive. The U-Boot serial log at 1,500,000 baud reports the selector
+target and the trial outcome. Compare throughput only after verifying
+the rates. Power off and boot the original card to restore the baseline.
+
+### Maximum CPU clock trial
+
+`h4-armclk-max-debug` requests 1,992 MHz through U-Boot's SCMI clock
+driver. The [FriendlyARM R5S board file](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk3568-nanopi5-rev01.dts#L11-L16)
+includes the [RK3568 operating points](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk3568.dtsi#L273-L286).
+The [CPU clock provider](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk356x.dtsi#L65-L76)
+is SCMI clock 0. The PLL configuration for RV1126B in the linked
+driver history does not apply to RK3568.
+
+The [R5S regulator](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk3568-nanopi5-common.dtsi#L313-L326)
+has a 900,000 microvolt initial target in FriendlyARM Linux. That value
+would skip this trial. The debug image never raises voltage. It requires
+the full 1,150,000 microvolt target because it lacks Linux voltage
+calibration. It reads the RK3568 identification and the five-bit grade
+from OTP, preferring the remark as in
+[FriendlyARM's operating point selection](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/drivers/soc/rockchip/rockchip_opp_select.c#L1316-L1366).
+The trial admits codes 0, 1, 2 and 0x13. It skips M, J, unknown grades
+and failed reads. The boot checks above still apply.
+
+The [vendor thermal policy](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk356x.dtsi#L3333-L3355)
+uses CRU shutdown at 120 C with Linux thermal management and
+[fan trips at 55 and 65 C](https://github.com/friendlyarm/kernel-rockchip/blob/30d3e1c2470a7282f37b96fdd4354314dda69aa3/arch/arm64/boot/dts/rockchip/rk3568-nanopi5-rev01.dts#L266-L296).
+The seL4 image has no equivalent governor. It retains the stricter GPIO
+shutdown checks above. A board with only the vendor CRU policy will skip
+this trial. Use external cooling and temperature monitoring.
+
+Only U-Boot proper maps the SCMI mailbox page at `0x10f000` as
+non-cacheable. It binds the firmware driver after preflight. A missing
+clock or unexpected starting rate skips the request. A failed change,
+rounded rate, or failed post-check triggers an 816 MHz request through
+the same firmware. Failed rollback verification stops handoff.
+
+```sh
+. scripts/env
+python3 scripts/build-router-performance h4-armclk-max-debug out/armclk-max-debug
+```
+
+Check the serial log for `R5S ARMCLK readback 1992 MHz` or the skip
+reason. For APLL, expect four `1992000000` readings from the LAN command
+above. With PVTPLL the serial result is firmware readback only. The LAN
+decoder cannot measure that source. Neither result establishes sustained
+performance or safe operating temperature.

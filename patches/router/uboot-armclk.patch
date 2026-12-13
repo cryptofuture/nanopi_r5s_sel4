@@ -1,0 +1,31 @@
+--- a/drivers/clk/rockchip/clk_rk3568.c
++++ b/drivers/clk/rockchip/clk_rk3568.c
+@@ -2982,3 +2982,7 @@
+ 	.plat_auto	= sizeof(struct rk3568_clk_plat),
+ #endif
+ };
++
++#ifndef CONFIG_XPL_BUILD
++#include "r5s_armclk.h"
++#endif
+--- a/drivers/clk/rockchip/clk_pll.c
++++ b/drivers/clk/rockchip/clk_pll.c
+@@ -344,8 +344,17 @@
+ 		  1 << RK3036_PLLCON1_PWRDOWN_SHIFT);
+ 
+ 	/* waiting for pll lock */
+-	while (!(readl(base + pll->con_offset + 0x4) & (1 << pll->lock_shift)))
++#ifndef CONFIG_XPL_BUILD
++	extern bool r5s_armclk_transition;
++	unsigned int left = 10000;
++#endif
++	while (!(readl(base + pll->con_offset + 0x4) & (1 << pll->lock_shift))) {
++#ifndef CONFIG_XPL_BUILD
++		if (r5s_armclk_transition && !left--)
++			return -ETIMEDOUT;
++#endif
+ 		udelay(1);
++	}
+ 
+ 	if (!(pll->pll_flags & ROCKCHIP_PLL_FIXED_MODE)) {
+ 		rk_clrsetreg(base + pll->mode_offset,

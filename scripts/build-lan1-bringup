@@ -43,7 +43,7 @@ check_stack(base / 'system.system', base / 'microkit-report.txt')
 lock = json.loads((root / 'sources.lock').read_text())
 trace.clone_inputs(base / 'work', lock)
 early = runpy.run_path(str(root / 'scripts/build-native-net'))['early_header']()
-trace.build_uboot(base, profile, payload, 0, early, build_reference=smp)
+trace.build_uboot(base, profile, payload, 0, early, build_reference=smp, armclk_trial=options.get("R5S_ARMCLK_MHZ"))
 relative = 'microkit/build/nanopi_r5s_trace/debug/sel4/build/gen_headers/plat/machine/devices_gen.h'
 target = base / 'work' / relative
 target.parent.mkdir(parents=True, exist_ok=True)
