@@ -105,6 +105,10 @@ profiles["h4-msix"] = profiles["h4-production"] | dict(
     R5S_B51_MSIX="1",
 )
 profiles["h4-msix-debug"] = profiles["h4-debug"] | dict(R5S_B51_MSIX="1")
+profiles["h4-armclk-debug"] = profiles["h4-msix-debug"] | dict(
+    R5S_ZC_USER_CACHE="1", R5S_ZC_DSB_TRIM="1", R5S_CACHE_TIMING="1", R5S_ARMCLK_MHZ="1104",
+)
+profiles["h4-armclk-max-debug"] = profiles["h4-armclk-debug"] | dict(R5S_ARMCLK_MHZ="1992")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("profile", choices=profiles)
 parser.add_argument("destination", type=Path)

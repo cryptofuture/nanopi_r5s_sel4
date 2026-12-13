@@ -1,0 +1,56 @@
+--- a/drivers/clk/rockchip/clk_rk3568.c
++++ b/drivers/clk/rockchip/clk_rk3568.c
+@@ -2982,3 +2982,7 @@
+ 	.plat_auto	= sizeof(struct rk3568_clk_plat),
+ #endif
+ };
++
++#ifndef CONFIG_XPL_BUILD
++#include "r5s_armclk.h"
++#endif
+--- a/arch/arm/mach-rockchip/rk3568/rk3568.c
++++ b/arch/arm/mach-rockchip/rk3568/rk3568.c
+@@ -61,7 +61,24 @@
+ 	{
+ 		.virt = 0x0UL,
+ 		.phys = 0x0UL,
++#ifdef CONFIG_XPL_BUILD
+ 		.size = 0xf0000000UL,
++#else
++		.size = 0x10f000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE
++	}, {
++		/* BL31 and U-Boot share the SCMI mailbox without cache maintenance. */
++		.virt = 0x10f000UL,
++		.phys = 0x10f000UL,
++		.size = 0x1000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
++			 PTE_BLOCK_INNER_SHARE
++	}, {
++		.virt = 0x110000UL,
++		.phys = 0x110000UL,
++		.size = 0xefef0000UL,
++#endif
+ 		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
+ 			 PTE_BLOCK_INNER_SHARE
+ 	}, {
+--- a/drivers/firmware/scmi/smccc_agent.c
++++ b/drivers/firmware/scmi/smccc_agent.c
+@@ -119,9 +119,4 @@
+ }
+ 
+-static const struct udevice_id scmi_smccc_ids[] = {
+-	{ .compatible = "arm,scmi-smc" },
+-	{ }
+-};
+-
+ static const struct scmi_agent_ops scmi_smccc_ops = {
+ 	.of_get_channel = scmi_smccc_get_channel,
+@@ -132,5 +127,5 @@
+ 	.name		= "scmi-over-smccc",
+ 	.id		= UCLASS_SCMI_AGENT,
+-	.of_match	= scmi_smccc_ids,
++	/* Bind only after the R5S clock trial passes preflight. */
+ 	.plat_auto	= sizeof(struct scmi_smccc_channel),
+ 	.of_to_plat	= scmi_smccc_of_to_plat,

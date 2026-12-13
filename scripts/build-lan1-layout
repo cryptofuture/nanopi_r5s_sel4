@@ -91,6 +91,8 @@ sdk_config = options.get("R5S_SDK_CONFIG", "debug")
 if sdk_config != "debug" and not smp:
     sys.exit("A non-debug SDK requires an SMP router schedule")
 lan_b51_udp = os.environ.get('R5S_LAN_B51_UDP') == '1'
+if "R5S_ARMCLK_MHZ" in options and not (sdk_config == "debug" and workers and lan_b51_udp):
+    sys.exit("ARMCLK trial requires a debug worker build with LAN diagnostics")
 if lan_b51_udp and not routing:
     sys.exit('LAN B51 status requires the dual-lan-router checkpoint')
 # Production flavor gates: R5S_FIRMWARE_LOG=1 drops the 'quiet' feature (debug

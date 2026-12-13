@@ -1,5 +1,5 @@
 from handoff_trace import *
-def build_uboot(base, profile, payload, stop, trace_header=None, *, build_reference=False):
+def build_uboot(base, profile, payload, stop, trace_header=None, *, build_reference=False, armclk_trial=None):
     source = base / 'work/u-boot'
     output = base / profile
     output.mkdir(exist_ok=True)
@@ -29,6 +29,22 @@ def build_uboot(base, profile, payload, stop, trace_header=None, *, build_refere
         command = ['make', '-C', source, f'O={reference}']
         run(command + ['nanopi-r5s-trace_defconfig'], base / f'logs/{profile}-reference-config.log', env=env)
         run(command + ['-j8'], base / f'logs/{profile}-reference-uboot.log', env=env)
+    if armclk_trial is not None:
+        require(armclk_trial in ('1104', '1992'), 'Unexpected ARMCLK rate')
+        require(build_reference, 'ARMCLK trial requires an unmodified reference build')
+        replace(source / 'cmd/r5sboot-trace.c', '    r5s_checkpoint(3);',
+                '    extern int r5s_armclk_trial(void);\n'
+                '    if (r5s_armclk_trial())\n'
+                '        return error(6, "ARMCLK transition failed");\n'
+                '    r5s_checkpoint(3);')
+        (source / 'drivers/clk/rockchip/r5s_armclk.h').write_text(
+            f'#define R5S_ARMCLK_MHZ {armclk_trial}\n' + (ROOT / 'firmware/r5s_armclk.h').read_text())
+        patch_name = 'uboot-armclk.patch'
+        if armclk_trial == '1992':
+            baseline_config += '\nCONFIG_SCMI_FIRMWARE=y\nCONFIG_CLK_SCMI=y\n'
+            patch_name = 'uboot-armclk-scmi.patch'
+        with (ROOT / 'patches/router' / patch_name).open('rb') as patch:
+            subprocess.run(['patch', '--batch', '--fuzz=0', '-p1'], cwd=source, stdin=patch, check=True)
     config.write_text(baseline_config + '\nCONFIG_EFI_PARTITION=y\n# CONFIG_SPL_EFI_PARTITION is not set\n# CONFIG_SPL_PARTITIONS is not set\n')
     dts.write_bytes(baseline_dts + b'\n' + (ROOT / 'firmware/vccio1-boot-policy.dtsi').read_bytes())
     original = subprocess.check_output(['git', '-C', str(source), 'show', 'HEAD:cmd/Makefile'])
@@ -46,8 +62,12 @@ def build_uboot(base, profile, payload, stop, trace_header=None, *, build_refere
     delta = {k: [before.get(k), after.get(k)] for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
     allowed = {'CONFIG_PARTITIONS', 'CONFIG_EFI_PARTITION', 'CONFIG_LIB_UUID', 'CONFIG_PARTITION_UUIDS',
                'CONFIG_EFI_PARTITION_ENTRIES_NUMBERS', 'CONFIG_EFI_PARTITION_ENTRIES_OFF'}
+    if armclk_trial == '1992':
+        scmi = {'CONFIG_SCMI_FIRMWARE', 'CONFIG_SCMI_AGENT_SMCCC', 'CONFIG_CLK_SCMI'}
+        require(all(after.get(key) == 'y' for key in scmi), 'Missing SCMI clock support')
+        allowed.update(scmi)
     require(set(delta) <= allowed and after.get('CONFIG_EFI_PARTITION') == 'y',
-            f'Unexpected configuration delta beyond the GPT parser fix: {delta}')
+            f'Unexpected U-Boot configuration delta: {delta}')
     (output / 'config-delta.json').write_text(json.dumps(delta, indent=2) + '\n')
     run(['make', '-C', source, f'O={build}', '-j8'], base / f'logs/{profile}-uboot.log', env=env)
     for name in ('idbloader.img', 'spl/u-boot-spl.bin'):
