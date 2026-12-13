@@ -32,10 +32,11 @@ never throughput evidence.
 | Write-back ZC pool + length-based cache ranges | Implemented, Board-tested | `R5S_ZC_CACHE=writeback` | Champion path |
 | EL0 `dc cvac`/`dc civac` for BeforeRx/BeforeTx | Implemented, Host-tested | `R5S_ZC_USER_CACHE=1`, `h4-el0` | AfterRx stays seL4 Invalidate (EL0 IVAC not granted) |
 | Dropped trailing `dsb sy` on GMAC arena path | Implemented | `cache.rs` | seL4 range flush already ends with kernel `dsb` |
-| Leading `dmb ishst` + optional trailing `dma_publish` trim | **Implemented, Host-tested** | `R5S_ZC_DSB_TRIM=1`, `h4-el0-dsb` / `h4-dsb` | New this pass |
-| Bounded same-page AfterRx pair API | **Implemented, Host-tested** | `R5S_ZC_AFTER_RX_SPAN=1`, `h4-el0-afterrx` / `h4-afterrx` | Pair API + page-mate model; B51 RX visit wiring deferred until AfterRx is measured hot |
-| Cache-op cycle counters | **Implemented** | `R5S_CACHE_TIMING=1`, `h4-benchmark` | `C_CACHE_CYCLES` + per-op counts |
+| Leading `dmb ishst` on EL0 DC path only | **Implemented, Host-tested** | `R5S_ZC_USER_CACHE=1`, `h4-el0` / `h4-el0-dsb` | seL4 syscall path must not pay this barrier (download regression) |
+| Optional trailing `dma_publish` trim | **Implemented** | `R5S_ZC_DSB_TRIM=1`, `h4-el0-dsb` / `h4-dsb` | Default off |
+| Cache-op timer ticks (cntvct_el0) | **Implemented** | `R5S_CACHE_TIMING=1`, `h4-benchmark` | PD-private accumulator, flushed on `flush_counts`; compact diag words 352–357 |
 | Cortex-A55 LSE atomics | **Implemented** | `R5S_A55_OPT=1` (h4) | `-C target-cpu=cortex-a55 -C target-feature=+lse` |
+| Bounded same-page AfterRx pair API | **Removed** | — | Not wired into B51 RX; removed until ownership-validated integration exists |
 | Schedule ladder (260/320/380/450 µs) | Implemented | `h4-workers*` | Existing; qualify on board |
 | seL4 utilization + budget exhaustion | Implemented, Board-tested | `h4-benchmark` | Existing |
 | GMAC PBL / AXI / EAME / dual TX | Implemented, Host-tested | `R5S_GMAC_*` | Board qualify before production |
@@ -44,7 +45,7 @@ never throughput evidence.
 | RK3568 CPU/DDR clock decode | Implemented, Host-tested | `rk3568_clock.rs` | Diagnostic only; no PLL rewrite |
 | Full ARM PMUv3 event suite | Deferred | — | Use existing seL4 util + cache timing first |
 | seL4 cache-syscall fastpath | Deferred | — | Only if board shows kernel time dominates |
-| B51 RX visit AfterRx pair wiring | Blocked on measurement | — | API ready; loop restructure only if AfterRx is hot |
+| B51 RX visit AfterRx pair | **Removed** | — | Unintegrated API removed; re-add only with ownership validation + board test |
 
 ---
 
@@ -54,11 +55,13 @@ never throughput evidence.
 
 `maintain_range` now:
 
-1. Issues a leading **`dmb ishst`** before clean/clean-invalidate so prior
-   payload stores are ordered into the DC ops (previously only
-   `compiler_fence`).
-2. Optionally times the DC/syscall body with `CNTVCT_EL0` into
-   `C_CACHE_CYCLES` when `R5S_CACHE_TIMING=1`.
+1. Issues a leading **`dmb ishst` only on the EL0 DC path** (`R5S_ZC_USER_CACHE=1`).
+   The seL4 syscall path must not pay this barrier — it regressed download
+   (see `docs/download-regression-rca.md`).
+2. Optionally times the DC/syscall body with `CNTVCT_EL0` into a PD-private
+   `AtomicU64` when `R5S_CACHE_TIMING=1`, flushed to shared meta on
+   `flush_counts` (no shared atomic per packet). Ticks are architectural
+   timer ticks, not CPU cycles.
 3. With **`R5S_ZC_DSB_TRIM=1`**, skips the redundant trailing
    `barrier::dma_publish()` after the cache path already completed
    (EL0 `dsb sy` or seL4 kernel `dsb`). Descriptor/queue publication still
@@ -70,18 +73,12 @@ never throughput evidence.
 followed by a full-system barrier. The trim is the surgical subset of the
 broader GMAC barrier audit (already applied on `cache.rs`).
 
-### 2. Bounded same-page AfterRx (`maintain_payload_after_rx_pair`)
+### 2. AfterRx pair API — removed
 
-Hard rules (never unconstrained `[min,max]` batching — board-rejected twice):
-
-- At most one page-mate pair (`id` / `id^1`) from **one** RX visit.
-- `BUFFER = 2048` ⇒ those IDs are the two halves of one 4 KiB page; seL4
-  VSpace flush refuses to cross a page, so that pair is the only legal span.
-- Union of the two **length-based** AfterRx ranges stays inside the page.
-- Any page cross / non-contiguous ID / ownership miss → per-buffer fallback.
-- Counters `C_AFTER_RX_MERGE` / `C_AFTER_RX_FALLBACK` (slots 65/66).
-
-Host model tests cover merge, page-split, duplicate IDs and size-0 skip.
+The page-mate pair helper was never wired into the RTL8125 RX visit loop.
+Per project rules it is removed until a complete integration with strict DMA
+ownership validation and physical testing exists. Do not treat a profile that
+merely builds as an optimization.
 
 ### 3. Cortex-A55 LSE (`scripts/build-lan1-layout`)
 
@@ -103,15 +100,13 @@ unchanged (AcqRel/Release as before).
 | `h4-el0` | + `R5S_ZC_USER_CACHE=1` | EL0 cache (existing) |
 | `h4-dsb` | production + `R5S_ZC_DSB_TRIM=1` | DSB trim A/B |
 | `h4-el0-dsb` | el0 + DSB trim | Combined cache A/B |
-| `h4-afterrx` | production + `R5S_ZC_AFTER_RX_SPAN=1` | AfterRx pair (when wired) |
-| `h4-el0-afterrx` | el0 + AfterRx span | Combined |
 | `h4-benchmark` | + `R5S_CACHE_TIMING=1` | Diagnostics |
 | `h4-el0-benchmark` | el0 + timing | Cache cost under EL0 |
 
 `h4-production` is unchanged (known-good recovery image).
 
 Options are allow-listed in `scripts/dual_lan_profile.py`:
-`R5S_ZC_DSB_TRIM`, `R5S_ZC_AFTER_RX_SPAN`, `R5S_CACHE_TIMING`.
+`R5S_ZC_DSB_TRIM`, `R5S_CACHE_TIMING`.
 
 ### 5. Host regression
 

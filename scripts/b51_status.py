@@ -340,6 +340,19 @@ def describe(words):
             )
             if report["wan"].get("tx_channels", 1) == 1 and words[359] & (1 << 31):
                 report["wan"]["tx_age_corrected"] = words[359] & 0x7fffffff
+        # Compact cache block (MTU-safe, words 352-357). Full 32-bit counts.
+        # Timer ticks are cntvct_el0 (architectural timer), not CPU cycles.
+        zc = report.setdefault("zc", {})
+        zc["cache_maintenance"] = words[352]
+        zc["cache_ops"] = {
+            "after_rx": words[353],
+            "before_rx": words[354],
+            "before_tx": words[355],
+        }
+        zc["cache_timer_ticks"] = words[356] | (words[357] << 32)
+        zc["cache_timer_source"] = "cntvct_el0"
+        zc["forwarded_upload_bytes"] = words[328] | (words[329] << 32)
+        zc["forwarded_download_bytes"] = words[330] | (words[331] << 32)
         return report
     if len(words) == 368 and words[25] == 15:
         legacy = list(words[:364])
