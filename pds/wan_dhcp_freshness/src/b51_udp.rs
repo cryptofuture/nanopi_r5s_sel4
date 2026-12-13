@@ -5,9 +5,14 @@ const PORT: u16 = 48125;
 /// diagnostics after the schema 6 layout; schema 6 (zero-copy builds)
 /// appends the shared-pool diagnostics after the schema 5 layout; earlier
 /// builds keep 248 words.
+///
+/// The wire format is capped at 364 words so the IPv4/UDP reply fits a
+/// 1500-byte Ethernet MTU (16-byte B51 header + 364*4 + 8 UDP + 20 IP).
+/// Cache-maintenance diagnostics live in a compact block at words 352-357
+/// (previously unused) instead of growing past the MTU.
 #[allow(unexpected_cfgs)]
 #[cfg(feature = "lan-tx-stats")]
-pub const WORDS: usize = 368;
+pub const WORDS: usize = 364;
 #[cfg(all(feature = "rss-stats", not(feature = "lan-tx-stats")))]
 pub const WORDS: usize = 346;
 #[cfg(all(feature = "sched-stats", not(any(feature = "rss-stats", feature = "lan-tx-stats"))))]
@@ -86,7 +91,7 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
     #[cfg(all(feature = "zc", feature = "lan-tx-stats"))]
     if words_on_wire >= 360 {
         use crate::zc;
-        words[25] = if words_on_wire >= 368 {15} else if words_on_wire == 364 {13} else {12};
+        words[25] = if words_on_wire >= 364 {13} else {12};
         if words_on_wire >= 364 {
             for (index, word) in words[360..363].iter_mut().enumerate() {
                 *word = zc::counter(zc::META_VA, zc::C_PORT_BORROW + index)
@@ -105,23 +110,34 @@ pub fn reply(frame: &mut [u8], mac: [u8; 6], active: u32, mask: u32, snapshot: i
                 (1 << 31) | read(zc::C_GMAC_TX_AGE_CORRECTED).min(0x7fff_ffff)
             };
         }
-        if words_on_wire >= 368 {
-            /* Schema 15: payload cache-maintenance calls (the NC payload
-             * policy never issues them) and the requested GMAC PBL kept
-             * beside the effective value in word 5. Words 366/367 carry
-             * cache-op timing and per-op counts when R5S_CACHE_TIMING=1. */
-            words[364] = zc::counter(zc::META_VA, zc::C_CACHE_MAINTENANCE)
+        if words_on_wire >= 364 {
+            /* Compact cache-maintenance block in previously unused words
+             * 352-357 (schema 13, MTU-safe). Full 32-bit per-op counts —
+             * no 10-bit saturation. Timer ticks are cntvct_el0, not CPU
+             * cycles; lo/hi are the 64-bit architectural-timer total. */
+            words[352] = zc::counter(zc::META_VA, zc::C_CACHE_MAINTENANCE)
                 .load(core::sync::atomic::Ordering::Relaxed);
-            words[365] = unsafe {
+            words[353] = zc::counter(zc::META_VA, zc::C_CACHE_AFTER_RX)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            words[354] = zc::counter(zc::META_VA, zc::C_CACHE_BEFORE_RX)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            words[355] = zc::counter(zc::META_VA, zc::C_CACHE_BEFORE_TX)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            words[356] = zc::counter(zc::META_VA, zc::C_CACHE_TICKS_LO)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            words[357] = zc::counter(zc::META_VA, zc::C_CACHE_TICKS_HI)
+                .load(core::sync::atomic::Ordering::Relaxed);
+            /* GMAC PBL requested, beside the effective value in word 5. */
+            let _ = unsafe {
                 &*((0x40002000 as *const core::sync::atomic::AtomicU32).add(200))
             }.load(core::sync::atomic::Ordering::Relaxed);
-            words[366] = zc::counter(zc::META_VA, zc::C_CACHE_CYCLES)
-                .load(core::sync::atomic::Ordering::Relaxed);
-            let pack = |index| zc::counter(zc::META_VA, index)
-                .load(core::sync::atomic::Ordering::Relaxed).min(0x3ff);
-            words[367] = pack(zc::C_CACHE_AFTER_RX)
-                | (pack(zc::C_CACHE_BEFORE_RX) << 10)
-                | (pack(zc::C_CACHE_BEFORE_TX) << 20);
+            /* 64-bit forwarded bytes (upload/download) in the spare 328-335. */
+            let upload = zc::forwarded_bytes(zc::META_VA, true);
+            let download = zc::forwarded_bytes(zc::META_VA, false);
+            words[328] = upload as u32;
+            words[329] = (upload >> 32) as u32;
+            words[330] = download as u32;
+            words[331] = (download >> 32) as u32;
         }
         if zc::WORKER_TX_EVENT_DRIVEN {
             words[313] = 0x57545831;

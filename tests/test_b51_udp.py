@@ -386,3 +386,79 @@ class WanStatusClient(unittest.TestCase):
             lan_ports=[2], destination_mac="02:52:35:53:00:02"))
         self.assertEqual(trace["wan_gmac_queue"]["last"], dict(id=50000, sequence=3, result="accepted"))
         self.assertIsNone(trace["wan_relay_rx"]["last"])
+
+    def test_compact_cache_block_fits_mtu_without_saturation(self):
+        """Schema 13 (364 words) is the MTU cap; cache counters are full-width."""
+        words = [0] * 364
+        words[7], words[25], words[26] = 6, 13, 3
+        words[352:358] = [50_000, 100_000, 80_000, 90_000, 0x1234_5678, 0x0000_0001]
+        words[328:332] = [0xFFFF_FFFF, 1, 0x0000_0010, 0]
+        nonce = b"cacheblk"
+        header = struct.pack("!4sHH8s", b"B51R", 1, 1, nonce)
+        payload = header + struct.pack("!364I", *words)
+        # 16-byte header + 364*4 + 8 UDP + 20 IP = 1500 exactly.
+        self.assertEqual(len(payload) + 28, 1500)
+        report = client["parse_reply"](payload, nonce)
+        zc = report["zc"]
+        self.assertEqual(zc["cache_maintenance"], 50_000)
+        self.assertEqual(zc["cache_ops"],
+                         {"after_rx": 100_000, "before_rx": 80_000, "before_tx": 90_000})
+        # Full 32-bit counts, not a 10-bit packed field.
+        self.assertGreater(zc["cache_ops"]["after_rx"], 0x3ff)
+        self.assertEqual(zc["cache_timer_ticks"], 0x1_1234_5678)
+        self.assertEqual(zc["cache_timer_source"], "cntvct_el0")
+        self.assertEqual(zc["forwarded_upload_bytes"], 0x1_FFFF_FFFF)
+        self.assertEqual(zc["forwarded_download_bytes"], 0x10)
+
+    def test_throughput_monitor_computes_mbps_from_counter_deltas(self):
+        monitor = client["throughput_monitor"]
+        samples = [
+            {"state": "live", "zc": {"forwarded_upload_bytes": 0, "forwarded_download_bytes": 0,
+                                     "cache_ops": {"after_rx": 1}},
+             "lan1": {"rx_packets": 0, "tx_completed": 0}, "lan2": None,
+             "wan": {"rx_packets": 0, "rx_bytes": 0}},
+            {"state": "live", "zc": {"forwarded_upload_bytes": 1_250_000, "forwarded_download_bytes": 2_500_000,
+                                     "cache_ops": {"after_rx": 3}},
+             "lan1": {"rx_packets": 100, "tx_completed": 200}, "lan2": None,
+             "wan": {"rx_packets": 50, "rx_bytes": 0}},
+        ]
+        # Advance the wall clock 1s per call so sample-to-sample dt is stable.
+        times = iter([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0,
+                      4.0, 4.0, 4.0, 5.0, 5.0, 5.0])
+        with patch.dict(monitor.__globals__) as env, patch("time.sleep"):
+            with patch.dict(env, fetch=unittest.mock.Mock(side_effect=samples)):
+                with patch("time.monotonic", side_effect=lambda: next(times, 10.0)):
+                    result = monitor("192.0.2.1", 1.0, count=2, timeout=30)
+        self.assertEqual(len(result), 2)
+        self.assertNotIn("upload_mbps", result[0])
+        self.assertIn("upload_mbps", result[1])
+        self.assertIn("download_mbps", result[1])
+        self.assertGreater(result[1]["upload_mbps"], 0)
+        self.assertGreater(result[1]["download_mbps"], 0)
+        self.assertEqual(result[1]["upload_pps"], 150.0 / max(result[1]["interval_s"], 1e-6))
+        self.assertEqual(result[1]["upload_bytes"], 1_250_000)
+        self.assertEqual(result[1]["download_bytes"], 2_500_000)
+        self.assertEqual(result[1]["cache_ops"], {"after_rx": 3})
+
+    def test_queue_report_still_fits_standard_mtu_request(self):
+        words = [0] * 364
+        words[7], words[25], words[26] = 6, 13, 3
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+            peer.bind(("127.0.0.1", 0))
+            peer.settimeout(3)
+            def serve():
+                request, addr = peer.recvfrom(2048)
+                header = struct.pack("!4sHH8s", b"B51R", 1, 1, request[8:16])
+                peer.sendto(header + struct.pack("!364I", *words), addr)
+                lengths.append(len(request))
+            lengths = []
+            thread = threading.Thread(target=serve)
+            thread.start()
+            fetch = client["fetch"]
+            with patch.dict(fetch.__globals__, PORT=peer.getsockname()[1]):
+                result = fetch("127.0.0.1", 3, True, queues=True)
+            thread.join(4)
+        self.assertEqual(lengths, [1500 - 28])
+        self.assertEqual(result["version"], 13)
+        self.assertEqual(result["zc"]["cache_maintenance"], 0)
+        self.assertEqual(result["zc"]["cache_timer_ticks"], 0)

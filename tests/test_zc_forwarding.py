@@ -140,6 +140,29 @@ class ZcLayout(unittest.TestCase):
         self.assertEqual(pool["size"], manifest["zc_buffers"] * 2048)
         self.assertEqual(manifest["lan_status_version"], 6)
 
+    def test_dmb_ishst_is_gated_to_el0_cache_path(self):
+        """The seL4 syscall path must not pay a leading dmb ishst (download RCA)."""
+        source = (ROOT / "pds/gmac_dma_corrected/src/zc.rs").read_text()
+        # The barrier must sit inside the R5S_ZC_USER_CACHE branch, not before it.
+        el0 = source.find('R5S_ZC_USER_CACHE") == Some("1")')
+        dmb = source.find("dmb ishst")
+        self.assertGreater(el0, 0)
+        self.assertGreater(dmb, el0)
+        # No AfterRx pair API left in the tree (unintegrated experiment).
+        self.assertNotIn("maintain_payload_after_rx_pair", source)
+        self.assertNotIn("AFTER_RX_SPAN", source)
+        # Cache ticks must stay inside the 64-slot counter array.
+        self.assertNotIn("C_CACHE_CYCLES", source)
+        self.assertIn("C_CACHE_TICKS_LO: usize = 52", source)
+        self.assertIn("C_CACHE_TICKS_HI: usize = 53", source)
+
+    def test_compact_status_schema_is_mtu_safe(self):
+        source = (ROOT / "pds/wan_dhcp_freshness/src/b51_udp.rs").read_text()
+        self.assertIn("pub const WORDS: usize = 364;", source)
+        self.assertNotIn("pub const WORDS: usize = 368;", source)
+        # 16-byte B51 header + 364*4 + 8 UDP + 20 IP == 1500.
+        self.assertEqual(16 + 364 * 4 + 8 + 20, 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

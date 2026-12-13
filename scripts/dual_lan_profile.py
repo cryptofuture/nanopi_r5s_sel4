@@ -254,7 +254,6 @@ def optimization_options():
         "R5S_ZC_CACHE": ("nc", "writeback"),
         "R5S_ZC_USER_CACHE": ("0", "1"),
         "R5S_ZC_DSB_TRIM": ("0", "1"),
-        "R5S_ZC_AFTER_RX_SPAN": ("0", "1"),
         "R5S_CACHE_TIMING": ("0", "1"),
         "R5S_ZC_POOL_BUFFERS": ("512", "1024"),
         "R5S_ZERO_COPY": ("0", "1"),

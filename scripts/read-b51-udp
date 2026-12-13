@@ -121,6 +121,70 @@ def speedtest_samples(host, seconds):
     return samples
 
 
+def throughput_monitor(host, interval, count=None, timeout=150):
+    """Passive upload/download rates from diagnostic counter deltas.
+
+    Samples the MTU-safe queue report (364 words) and computes Mbps, packets
+    per second and counter deltas over `interval` seconds. Uses the 64-bit
+    forwarded-byte totals when present so long runs do not overflow.
+    """
+    if interval <= 0:
+        raise ValueError("interval must be positive")
+    samples = []
+    previous = None
+    previous_at = None
+    taken = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and (count is None or taken < count):
+        now = time.monotonic()
+        try:
+            data = fetch(host, min(interval, max(0.2, deadline - now)), True, queues=True)
+        except TimeoutError:
+            samples.append(dict(seconds=round(now, 3), missed=True))
+            time.sleep(interval)
+            continue
+        zc = data.get("zc") or {}
+        upload = zc.get("forwarded_upload_bytes")
+        download = zc.get("forwarded_download_bytes")
+        # Fall back to 32-bit port counters when the compact block is absent.
+        lan1 = data.get("lan1") or {}
+        lan2 = data.get("lan2") or {}
+        wan = data.get("wan") or {}
+        packets_up = (wan.get("rx_packets") or 0) + sum(
+            (p.get("rx_packets") or 0) for p in (lan1, lan2))
+        packets_down = (lan1.get("tx_completed") or 0) + (lan2.get("tx_completed") or 0)
+        if upload is None:
+            upload = (lan1.get("rx_bytes") or 0) + (lan2.get("rx_bytes") or 0)
+        if download is None:
+            download = (wan.get("rx_bytes") or 0)
+        sample = dict(
+            seconds=round(now, 3),
+            upload_bytes=upload,
+            download_bytes=download,
+            upload_packets=packets_up,
+            download_packets=packets_down,
+            cache_ops=zc.get("cache_ops"),
+            cache_timer_ticks=zc.get("cache_timer_ticks"),
+        )
+        if previous is not None and previous_at is not None:
+            dt = now - previous_at
+            if dt > 0:
+                sample.update(
+                    upload_mbps=round((upload - previous["upload_bytes"]) * 8 / dt / 1e6, 3),
+                    download_mbps=round((download - previous["download_bytes"]) * 8 / dt / 1e6, 3),
+                    upload_pps=round((packets_up - previous["upload_packets"]) / dt, 2),
+                    download_pps=round((packets_down - previous["download_packets"]) / dt, 2),
+                    interval_s=round(dt, 3),
+                )
+        samples.append(sample)
+        previous = sample
+        previous_at = now
+        taken += 1
+        if count is None or taken < count:
+            time.sleep(max(0, interval - (time.monotonic() - now)))
+    return samples
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("router_ip", type=IPv4Address, help="WAN lease or LAN gateway with LAN status enabled")
@@ -131,6 +195,9 @@ if __name__ == "__main__":
     mode.add_argument("--workers", action="store_true", help="request directional worker and rejection counters")
     mode.add_argument("--speedtest", type=int, metavar="SECONDS", help="sample upload counters during an external speed test")
     mode.add_argument("--lan-tx", action="store_true", help="request direct LAN TX backlog per worker")
+    mode.add_argument("--monitor", nargs="?", const=1.0, type=float, metavar="SECONDS",
+                      help="passive throughput monitor: sample counter deltas every SECONDS (default 1.0)")
+    parser.add_argument("--monitor-count", type=int, default=None, help="stop the monitor after N samples")
     parser.add_argument("--live", action="store_true", help="return the first available checkpoint, including waiting or terminal")
     parser.add_argument("--timeout", type=float, default=150, help="overall deadline in seconds")
     args = parser.parse_args()
@@ -138,8 +205,13 @@ if __name__ == "__main__":
         parser.error("timeout must be finite and positive")
     if args.speedtest is not None and args.speedtest < 2:
         parser.error("speedtest capture needs at least two seconds")
+    if args.monitor is not None and args.monitor <= 0:
+        parser.error("monitor interval must be positive")
     try:
-        if args.speedtest:
+        if args.monitor is not None:
+            print(json.dumps(throughput_monitor(
+                args.router_ip, args.monitor, args.monitor_count, args.timeout)))
+        elif args.speedtest:
             print(json.dumps(speedtest_samples(args.router_ip, args.speedtest)))
         else:
             print(json.dumps(fetch(args.router_ip, args.timeout, args.live, args.scheduler, args.rss, args.lan_tx, args.queues, args.workers), indent=2))
