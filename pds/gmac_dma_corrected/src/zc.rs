@@ -1401,6 +1401,10 @@ pub fn lan_irq_wait_enabled() -> bool {
         && option_env!("R5S_B51_MSIX") == Some("1") && option_env!("R5S_GMAC_HYBRID_IRQ") == Some("1")
 }
 
+pub fn lan_worker_waiting(busy: bool, clock: u64, poll_until: u64, local_refs: usize) -> bool {
+    !busy && clock < poll_until && RefQueue::depth(local_refs).is_ok_and(|n| n != 0)
+}
+
 fn lan_wake(meta: usize, port: usize) -> &'static AtomicU32 {
     assert!(port < 2);
     word(meta + LAN_WAKE_BASE, port * 64)
@@ -1805,12 +1809,25 @@ pub enum PayloadCache {
     BeforeRx,
     AfterRx(usize),
     BeforeTx(usize),
+    UploadHeader,
+}
+
+pub fn upload_cache_op(worker: usize, source: Option<usize>, r: &Ref, size: usize, transport: bool) -> PayloadCache {
+    // Only a direct RX slot has a DMA-written tail. NAT and GMAC header preparation modify bytes 0..52.
+    if option_env!("R5S_WAN_HEADER_CLEAN") == Some("1") && transport && worker < 4
+        && (65..=1514).contains(&size) && size == usize::from(r.len)
+        && (0..2).any(|port| source == Some(fast_lan_requests(port, worker))
+            && r.flags == (FLAG_NAT_VALIDATED | ((port as u16 + 1) << LAN_INGRESS_SHIFT))) {
+        return PayloadCache::UploadHeader;
+    }
+    PayloadCache::BeforeTx(size.max(60))
 }
 
 fn payload_cache_range(id: u32, operation: PayloadCache) -> Result<(usize, usize), ()> {
     let start = payload_cache_address(id).ok_or(())?;
     let length = match operation {
         PayloadCache::BeforeRx => BUFFER,
+        PayloadCache::UploadHeader => 64,
         PayloadCache::AfterRx(length) | PayloadCache::BeforeTx(length) => length,
     };
     if !(1..=BUFFER).contains(&length) { return Err(()); }
@@ -1824,7 +1841,8 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
     let timed = CACHE_TIMING;
     let t0 = if timed { now_ticks() } else { 0 };
     // Invalidate-only is privileged. Cleaning after RX could overwrite device data.
-    if option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_)) {
+    if matches!(operation, PayloadCache::UploadHeader)
+        || (option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_))) {
         unsafe {
             core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             clean_lines(start, end, matches!(operation, PayloadCache::BeforeRx));
@@ -1836,7 +1854,7 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
             match operation {
                 PayloadCache::BeforeRx => raw.seL4_ARM_VSpace_CleanInvalidate_Data(3, start as _, end as _),
                 PayloadCache::AfterRx(_) => raw.seL4_ARM_VSpace_Invalidate_Data(3, start as _, end as _),
-                PayloadCache::BeforeTx(_) => raw.seL4_ARM_VSpace_Clean_Data(3, start as _, end as _),
+                PayloadCache::BeforeTx(_) | PayloadCache::UploadHeader => raw.seL4_ARM_VSpace_Clean_Data(3, start as _, end as _),
             }
         });
         if error != 0 { return Err(()); }
@@ -1844,7 +1862,7 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
     finish_maintenance(match operation {
         PayloadCache::AfterRx(_) => C_CACHE_AFTER_RX,
         PayloadCache::BeforeRx => C_CACHE_BEFORE_RX,
-        PayloadCache::BeforeTx(_) => C_CACHE_BEFORE_TX,
+        PayloadCache::BeforeTx(_) | PayloadCache::UploadHeader => C_CACHE_BEFORE_TX,
     }, t0, 1);
     Ok(())
 }
@@ -2029,6 +2047,34 @@ fn payload_maintenance_rounds_within_the_owned_buffer() {
     assert!(payload_cache_range(id, BeforeTx(0)).is_err());
     assert!(payload_cache_range(id, AfterRx(BUFFER + 1)).is_err());
     assert!(payload_cache_range(id + 1, BeforeRx).is_err());
+}
+
+#[test]
+fn upload_clean_requires_matching_direct_queue_and_validated_frame() {
+    use PayloadCache::*;
+    let id = BUFFERS as u32 - 1;
+    let start = payload_cache_address(id).unwrap();
+    for worker in 0..4 {
+        for port in 0..2 {
+            let source = Some(fast_lan_requests(port, worker));
+            let flags = FLAG_NAT_VALIDATED | ((port as u16 + 1) << LAN_INGRESS_SHIFT);
+            let r = Ref { len: 1514, flags, ..Ref::new(id, 1) };
+            let op = upload_cache_op(worker, source, &r, 1514, true);
+            let bytes = if option_env!("R5S_WAN_HEADER_CLEAN") == Some("1") { 64 } else { 1536 };
+            assert_eq!(payload_cache_range(id, op), Ok((start, start + bytes)));
+            for queue in [None, Some(fast_lan_requests(1 - port, worker)),
+                          Some(fast_lan_requests(port, worker ^ 1)), Some(fast_wan_requests(worker))] {
+                assert!(matches!(upload_cache_op(worker, queue, &r, 1514, true), BeforeTx(1514)));
+            }
+            for bit in [FLAG_NAT_VALIDATED, FLAG_WAN, FLAG_COPY, FLAG_TTL, FLAG_LAN_TOKEN, FLAG_GRO_FIRST] {
+                let changed = Ref { flags: flags ^ bit, ..r };
+                assert!(matches!(upload_cache_op(worker, source, &changed, 1514, true), BeforeTx(1514)));
+            }
+            assert!(matches!(upload_cache_op(worker, source, &r, 1514, false), BeforeTx(1514)));
+            assert!(matches!(upload_cache_op(worker, source, &r, 1500, true), BeforeTx(1500)));
+            assert!(matches!(upload_cache_op(worker, source, &Ref { len: 42, ..r }, 42, true), BeforeTx(60)));
+        }
+    }
 }
 
 #[test]
@@ -2612,6 +2658,23 @@ mod tests {
     }
 
     #[test]
+    fn local_worker_can_end_only_an_idle_poll() {
+        let memory = [const { AtomicU32::new(0) }; RQ_BYTES / 4];
+        let refs = memory.as_ptr() as usize;
+        assert!(!lan_worker_waiting(false, 10, 20, refs));
+        let r = Ref::new(1, 40);
+        assert_eq!(RefQueue::push(refs, &r), Ok(true));
+        assert!(RefQueue::claim_pending_wake(refs));
+        assert!(!lan_worker_waiting(true, 10, 20, refs));
+        assert!(!lan_worker_waiting(false, 20, 20, refs));
+        assert!(lan_worker_waiting(false, 10, 20, refs));
+        assert_eq!(RefQueue::pop(refs).unwrap().unwrap().id(), r.id());
+        assert!(!lan_worker_waiting(false, 10, 20, refs));
+        rq_head(refs).store(RQ_COUNT + 2, Ordering::Release);
+        assert!(!lan_worker_waiting(false, 10, 20, refs));
+    }
+
+    #[test]
     fn lan_sleep_covers_both_sides_of_publication_and_coalesces_wakes() {
         let memory = [const { AtomicU32::new(0) }; META_BYTES / 4];
         let meta = memory.as_ptr() as usize;
@@ -2728,17 +2791,22 @@ mod tests {
         let base = meta.base();
         let (first, end) = PARTITION_BOUNDS[PARTITION_WAN];
         let mut taken = Vec::new();
-        for _ in first..end {
-            taken.push(alloc(base, PARTITION_WAN).expect("quota"));
+        let (reserve, limit) = PARTITION_BOUNDS[PARTITIONS];
+        for id in (first..end).chain(reserve..limit) {
+            let r = alloc(base, PARTITION_WAN).expect("quota or shared reserve");
+            assert_eq!(r.id(), id);
+            taken.push(r);
         }
         assert!(alloc(base, PARTITION_WAN).is_none());
-        assert!(alloc(base, PARTITION_LAN1).is_some(), "other partition unaffected");
+        for port in [PARTITION_LAN1, PARTITION_LAN2] {
+            assert_eq!(alloc(base, port).unwrap().id(), PARTITION_BOUNDS[port].0);
+        }
         let r = taken.pop().unwrap();
         assert_eq!(reject(base, &r), Err(()), "an unpublished RX buffer recycles, it does not reject");
         assert_eq!(recycle(base, &r), Ok(()));
         assert!(alloc(base, PARTITION_WAN).is_some(), "freed buffer is reused");
         let (used, free, _) = occupancy(base);
-        assert_eq!(used, (end - first) as u32 + 1, "wan quota re-filled plus one LAN1 buffer");
+        assert_eq!(used, end - first + (limit - reserve) + 2);
         assert_eq!(free, BUFFERS as u32 - used);
     }
 

@@ -83,10 +83,13 @@ ROUTER_SCHEDULE["multicore"] = {
     "logical_lan": 440, "forward0": 175, "forward1": 200, "forward2": 300, "forward3": 300,
 }
 
+RR_SCHEDULE = "wan-throughput-isolated-rr"
+RR_UPLOAD_SCHEDULE = "wan-throughput-isolated-rr-upload"
+RR_SCHEDULES = (RR_SCHEDULE, RR_UPLOAD_SCHEDULE)
 WORKER_SCHEDULES = ("multicore", "high-throughput", "bidirectional", "wan-throughput",
                     "wan-throughput-isolated", "wan-throughput-isolated-upload",
                     "wan-throughput-isolated-workers", "wan-throughput-isolated-workers-max",
-                    "wan-throughput-isolated-workers2")
+                    "wan-throughput-isolated-workers2", *RR_SCHEDULES)
 SMP_SCHEDULES = ("quad-core", *WORKER_SCHEDULES)
 ROUTER_SCHEDULE["high-throughput"] = {
     **ROUTER_SCHEDULE["multicore"], "gmac": 480, "wan": 250, "forward0": 240,
@@ -110,6 +113,16 @@ ROUTER_SCHEDULE["wan-throughput"] = {
 # All router budgets match wan-throughput.
 ROUTER_SCHEDULE["wan-throughput-isolated"] = {
     **ROUTER_SCHEDULE["wan-throughput"], "health": 90,
+}
+ROUTER_SCHEDULE[RR_SCHEDULE] = ROUTER_SCHEDULE["wan-throughput-isolated"].copy()
+# Upload sustain candidate. Cutting lan1 to 500 µs gives the CPU 2 local
+# worker 150 µs more under LAN1 RX load (board: 102→154 Mbps upload).
+# heartbeat/gmac are pinned: a later experiment left heartbeat=60 in the
+# system description (configure_schedule only writes keys present in the
+# profile) and that image failed to run on hardware.
+ROUTER_SCHEDULE[RR_UPLOAD_SCHEDULE] = {
+    **ROUTER_SCHEDULE[RR_SCHEDULE],
+    "heartbeat": 200, "gmac": 710, "lan1": 500, "forward2": 450,
 }
 
 # Upload-focused variant of the isolated placement. A single LAN→WAN flow is
@@ -254,6 +267,8 @@ def optimization_options():
         "R5S_ZC_CACHE": ("nc", "writeback"),
         "R5S_ZC_USER_CACHE": ("0", "1"),
         "R5S_ZC_DSB_TRIM": ("0", "1"),
+        "R5S_KERNEL_ZC_CACHE": ("0", "1"),
+        "R5S_WAN_HEADER_CLEAN": ("0", "1"),
         "R5S_CACHE_TIMING": ("0", "1"),
         "R5S_ZC_POOL_BUFFERS": ("512", "1024"),
         "R5S_ZERO_COPY": ("0", "1"),
@@ -306,7 +321,7 @@ def configure_schedule(system, profile):
         placement["wan"] = 1
     if profile in ("wan-throughput-isolated", "wan-throughput-isolated-upload",
                    "wan-throughput-isolated-workers", "wan-throughput-isolated-workers-max",
-                   "wan-throughput-isolated-workers2"):
+                   "wan-throughput-isolated-workers2", *RR_SCHEDULES):
         # GMAC alone with the supervisors on CPU 1; CPU 0 hosts the
         # dispatcher, WAN app and the two upper workers.
         placement["gmac"] = 1
@@ -323,11 +338,20 @@ def configure_schedule(system, profile):
     if smp:
         for name, core in expected.items():
             domains[name].set("cpu", str(core))
+    rr = {f"forward{i}" for i in range(4)} if profile in RR_SCHEDULES else set()
     totals = [0] * (4 if smp else 1)
     for name, pd in domains.items():
         cpu, budget = int(pd.get("cpu", "0")), int(pd.get("budget"))
-        if cpu != expected[name] or pd.get("period") != "1000" or budget <= 0:
+        if rr:
+            priority = int(pd.get("priority", "0"))
+            if (name in rr and priority != 96) or (name not in rr and priority <= 96):
+                raise ValueError("Round-robin workers must share the lowest priority")
+        valid_period = pd.get("period") == "1000" or (name in rr and pd.get("period") == str(budget))
+        if cpu != expected[name] or not valid_period or budget <= 0:
             raise ValueError("Unexpected CPU placement, period or budget")
         totals[cpu] += budget
     if any(total > 1000 for total in totals):
         raise ValueError("Router schedule exceeds one CPU")
+    # Keep room for a full turn per worker before letting them share spare CPU time.
+    for name in rr:
+        domains[name].set("period", domains[name].get("budget"))

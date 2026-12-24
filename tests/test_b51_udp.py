@@ -13,6 +13,23 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class WanStatusClient(unittest.TestCase):
+    def test_worker_pressure_uses_only_tagged_spare_rx_queue_slots(self):
+        words = [0] * 360
+        words[7], words[25], words[26] = 6, 12, 3
+        words[339:341] = [17, 0x80040302]
+        words[341:346] = [2, 70, 80, 19, 0x01020304]
+        self.assertNotIn("local_worker_waits", client["describe"](words)["lan1"])
+        words[334] = 3 << 20
+        report = client["describe"](words)
+        self.assertEqual(report["lan1"]["rx_worker_peak_since_boot"], [2, 3, 4, 128])
+        self.assertEqual(report["lan1"]["local_worker_waits"], 17)
+        self.assertEqual(report["lan2"]["local_worker_waits"], 19)
+        self.assertEqual(report["lan2"]["rss"]["packets_per_queue"], [70, 80])
+        words[341] = 4
+        report = client["describe"](words)
+        self.assertNotIn("local_worker_waits", report["lan2"])
+        self.assertEqual(report["lan2"]["rss"]["packets_per_queue"], words[342:346])
+
     def test_lan_event_wakes_do_not_alias_gmac_tx_peaks(self):
         words = [0] * 360
         words[7], words[25], words[26] = 6, 12, 3

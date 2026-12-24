@@ -31,6 +31,15 @@ pub fn read(port_mask: u32, logical: bool) -> Option<[u32; WORDS]> {
             words[28 + port * 2] = read(base,278);
             #[cfg(feature = "rss-stats")]
             for i in 0..5 { words[336 + port * 5 + i] = read(base, 279 + i); }
+            #[cfg(all(feature = "lan-tx-stats", feature = "zc"))]
+            if option_env!("R5S_SDK_CONFIG") == Some("debug") && crate::zc::lan_irq_wait_enabled()
+                && read(base, 288) != 0 && matches!(read(base, 279), 1 | 2) {
+                // RX queues 2 and 3 are unused on these layouts.
+                words[334] |= 1 << (20 + port);
+                words[339 + port * 5] = read(base, 295);
+                words[340 + port * 5] = (0..4).fold(0, |packed, worker|
+                    packed | (read(base, 296 + worker).min(255) << (worker * 8)));
+            }
         }
         for i in 0..9 { words[start + i] = read(base, i); }
         if logical { for i in 0..12 { words[start + 12 + i] = read(base, 32 + i); } }

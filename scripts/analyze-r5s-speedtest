@@ -55,7 +55,7 @@ def throughput(points):
 
 
 def summarize(samples, start=0, end=math.inf):
-    series, clocks, peaks = {}, set(), {}
+    series, clocks, peaks, rx_peaks = {}, set(), {}, {}
     previous = -1
     missed = count = 0
     for sample in samples:
@@ -73,6 +73,8 @@ def summarize(samples, start=0, end=math.inf):
             if type(value) is int:
                 series.setdefault(key, []).append((t, value))
         for port in ("lan1", "lan2"):
+            for i, n in enumerate((sample.get(port) or {}).get("rx_worker_peak_since_boot", [])):
+                rx_peaks[f"{port}.worker{i}"] = n
             for i, n in enumerate((sample.get(port) or {}).get("direct_worker_tx_pending", [])):
                 key = f"{port}.worker{i}"
                 peaks[key] = max(peaks.get(key, 0), n)
@@ -87,8 +89,10 @@ def summarize(samples, start=0, end=math.inf):
             valid = False
         deltas[key] = dict(start=points[0][0], end=points[-1][0],
                            delta=points[-1][1] - points[0][1] if valid else None)
-        if valid and key in ("wan.worker_tx.wake_passes", "wan.worker_tx.notifications",
-                              "wan.irq_deliveries", "wan.irq_without_dma"):
+        if valid and (key in ("wan.worker_tx.wake_passes", "wan.worker_tx.notifications",
+                              "wan.irq_deliveries", "wan.irq_without_dma")
+                      or key.endswith((".rx_notifications", ".tx_notifications", ".event_wakes", ".local_worker_waits",
+                                       ".rx_packets", ".rx_queue_drops", ".rx_unavailable_events"))):
             deltas[key]["per_second"] = round(deltas[key]["delta"] / (points[-1][0] - points[0][0]), 1)
     rates = {d: throughput(series.get(f"zc.forwarded_{d}_bytes", [])) for d in ("download", "upload")}
     download = rates["download"]
@@ -97,7 +101,8 @@ def summarize(samples, start=0, end=math.inf):
     ):
         download.update(status="tx_without_forwarded_bytes", mean_mbps=None)
     return dict(records=count, missed=missed, armclk_hz=[list(c) for c in sorted(clocks, key=str)],
-                forwarded=rates, sampled_tx_backlog_peak=peaks, resets=resets, counters=deltas)
+                forwarded=rates, sampled_tx_backlog_peak=peaks, rx_worker_peak_since_boot=rx_peaks,
+                resets=resets, counters=deltas)
 
 
 if __name__ == "__main__":

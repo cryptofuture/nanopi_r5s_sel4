@@ -1338,7 +1338,13 @@ fn serve<I: Registers>(
     let notify_workers = || {
         if zc::lan_fast_path() {
             for worker in 0..4 {
-                if zc::RefQueue::claim_pending_wake(zc::fast_lan_requests(LAN_PORT, worker)) {
+                let refs = zc::fast_lan_requests(LAN_PORT, worker);
+                if option_env!("R5S_SDK_CONFIG") == Some("debug")
+                    && let Ok(depth) = zc::RefQueue::depth(refs) {
+                    let peak = status(296 + worker);
+                    if depth > peak.load(Relaxed) { peak.store(depth, Relaxed); }
+                }
+                if zc::RefQueue::claim_pending_wake(refs) {
                     sel4_microkit::Channel::new(10 + worker).notify();
                 }
             }
@@ -1400,6 +1406,12 @@ fn serve<I: Registers>(
     #[cfg(all(feature = "zc", not(test)))]
     let mut poll_until = 0;
     #[cfg(not(test))]
+    let mut rx_drain = crate::msix::RxDrain::default();
+    #[cfg(all(feature = "zc", not(test)))]
+    let irq_wait = vectors != 0 && zc::lan_irq_wait_enabled();
+    #[cfg(all(not(feature = "zc"), not(test)))]
+    let irq_wait = false;
+    #[cfg(not(test))]
     let mut rx_since_poll = 0u32;
     #[cfg(not(test))]
     if vectors != 0 {
@@ -1423,9 +1435,16 @@ fn serve<I: Registers>(
             for (id, bits) in [(17, vectors & 0xffff), (18, vectors & !0xffff)] {
                 if badge & (1 << id) != 0 {
                     let regs = dma.registers();
-                    regs.write32(BAR + crate::msix::IRQ_STATUS, bits).map_err(|_| 171u32)?;
+                    let defer_rx = irq_wait && id == 17 && phy & 2 != 0;
+                    if defer_rx {
+                        rx_drain.begin(regs, BAR, vectors).map_err(|_| 171u32)?;
+                    } else {
+                        regs.write32(BAR + crate::msix::IRQ_STATUS, bits).map_err(|_| 171u32)?;
+                    }
                     sel4_microkit::Channel::new(id).irq_ack().map_err(|_| 171u32)?;
-                    regs.write32(BAR + crate::msix::IRQ_SET, bits).map_err(|_| 171u32)?;
+                    if !defer_rx {
+                        regs.write32(BAR + crate::msix::IRQ_SET, bits).map_err(|_| 171u32)?;
+                    }
                     status(289 + id - 17).fetch_add(1, Relaxed);
                 }
             }
@@ -2013,7 +2032,7 @@ fn serve<I: Registers>(
                 #[cfg(not(test))]
                 if vectors != 0 { rx_since_poll = rx_since_poll.saturating_add(stats.frames); }
                 #[cfg(feature = "zc")]
-                notify_workers();
+                if stats.frames != 0 { notify_workers(); }
             }
             if !busy { break; }
         }
@@ -2039,11 +2058,25 @@ fn serve<I: Registers>(
         #[cfg(feature = "tso")]
         tso_publish(&tso);
         #[cfg(all(feature = "zc", not(test)))]
-        if vectors != 0 && phy & 2 != 0 && zc::lan_irq_wait_enabled() {
+        // A higher-priority LAN driver polling an empty ring keeps the local NAT worker off CPU.
+        let local_wait = irq_wait && phy & 2 != 0 && zc::lan_worker_waiting(
+            busy, clock, poll_until, zc::fast_lan_requests(LAN_PORT, 2 + LAN_PORT));
+        #[cfg(all(feature = "zc", not(test)))]
+        if irq_wait && (phy & 2 == 0 || local_wait || (!busy && clock >= poll_until))
+            && rx_drain.rearm(dma.registers(), BAR).map_err(|_| 171u32)? {
+            // Flush the posted unmask with the status read, then rescan OWN before sleeping.
+            next_irq_poll = 0;
+            continue;
+        }
+        #[cfg(all(feature = "zc", not(test)))]
+        if irq_wait && phy & 2 != 0 {
             // MCS yield forfeits the remaining budget, even if a packet arrives immediately.
             if busy {
                 poll_until = clock + 24 * irq_interval_us(0);
-            } else if clock >= poll_until && zc::arm_lan_wait(zc::META_VA, LAN_PORT) {
+            } else if (clock >= poll_until || local_wait) && zc::arm_lan_wait(zc::META_VA, LAN_PORT) {
+                if option_env!("R5S_SDK_CONFIG") == Some("debug") && local_wait {
+                    status(295).fetch_add(1, Relaxed);
+                }
                 status(293).store(1, Release);
                 let (_, badge) = sel4::cap::Endpoint::from_bits(1).recv(sel4::cap::Reply::from_bits(4));
                 status(293).store(0, Release);

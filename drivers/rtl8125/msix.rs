@@ -12,6 +12,29 @@ pub const IRQ_CLEAR: u64 = 0xd00;
 pub const IRQ_STATUS: u64 = 0xd04;
 pub const IRQ_SET: u64 = 0xd0c;
 
+#[derive(Default)]
+pub struct RxDrain {
+    masked: u32,
+}
+
+impl RxDrain {
+    pub fn begin<I: ConfigIo>(&mut self, io: &mut I, bar: u64, vectors: u32) -> Result<(), I::Error> {
+        let rx = vectors & 0xffff;
+        if self.masked == 0 {
+            io.write32(bar + IRQ_CLEAR, rx)?;
+            self.masked = rx;
+        }
+        io.write32(bar + IRQ_STATUS, rx)
+    }
+
+    pub fn rearm<I: ConfigIo>(&mut self, io: &mut I, bar: u64) -> Result<bool, I::Error> {
+        if self.masked == 0 { return Ok(false); }
+        io.write32(bar + IRQ_SET, self.masked)?;
+        self.masked = 0;
+        Ok(true)
+    }
+}
+
 /// MSI-X message control bits (offset +2 of the capability).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsixControl {
@@ -249,6 +272,39 @@ pub fn stop<I: Registers>(ep: &mut DirectEndpoint<'_, I>, bar: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rx_burst_masks_only_rx_and_rearms_once() {
+        extern crate std;
+        const BAR: u64 = 0xf4200000;
+        struct Trace(std::vec::Vec<(u64, u32)>, bool);
+        impl ConfigIo for Trace {
+            type Error = ();
+            fn read32(&mut self, _: u64) -> Result<u32, ()> { unreachable!() }
+            fn write32(&mut self, addr: u64, bits: u32) -> Result<(), ()> {
+                if self.1 { return Err(()); }
+                self.0.push((addr - BAR, bits));
+                Ok(())
+            }
+            fn delay_us(&mut self, _: u32) {}
+        }
+        for queues in [1, 2, 4] {
+            let mut io = Trace(std::vec::Vec::new(), false);
+            let mut drain = RxDrain::default();
+            let vectors = vector_mask(queues, 2).unwrap();
+            let rx = (1 << queues) - 1;
+            assert_eq!(drain.rearm(&mut io, BAR), Ok(false));
+            drain.begin(&mut io, BAR, vectors).unwrap();
+            drain.begin(&mut io, BAR, vectors).unwrap();
+            assert_eq!(io.0, [(IRQ_CLEAR, rx), (IRQ_STATUS, rx), (IRQ_STATUS, rx)]);
+            io.1 = true;
+            assert_eq!(drain.rearm(&mut io, BAR), Err(()));
+            io.1 = false;
+            assert_eq!(drain.rearm(&mut io, BAR), Ok(true));
+            assert_eq!(drain.rearm(&mut io, BAR), Ok(false));
+            assert_eq!(&io.0[3..], &[(IRQ_SET, rx)]);
+        }
+    }
 
     #[test]
     fn aligned_windows_and_locked_mac_start_or_roll_back_before_bus_master() {

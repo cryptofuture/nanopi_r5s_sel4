@@ -169,6 +169,11 @@ def verify(path):
                     (manifest.get('zc_enabled') is not True or options.get('R5S_WORKER_LAN_EGRESS') != '1')):
                 raise ValueError('Invalid B51 TX queue layout')
             cache = options.get('R5S_ZC_CACHE', 'nc')
+            if options.get('R5S_WAN_HEADER_CLEAN') == '1' and (cache != 'writeback' or not all(
+                    options.get(name) == '1' for name in ('R5S_LAN_FAST_PATH', 'R5S_WORKER_WAN_EGRESS', 'R5S_ZC_TX_CHECKSUM'))):
+                raise ValueError('Invalid direct WAN header clean configuration')
+            if options.get('R5S_KERNEL_ZC_CACHE') == '1' and (cache != 'writeback' or ring not in ('256', '512')):
+                raise ValueError('Invalid kernel pool maintenance layout')
             if cache not in ('nc', 'writeback') or (cache == 'writeback' and manifest.get('zc_enabled') is not True):
                 raise ValueError('Invalid shared payload cache mode')
             if not b51_rx_fits(ring, queues, int(tx_queues)) or ((ring in ('256', '512') or queues != '1')

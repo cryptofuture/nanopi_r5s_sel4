@@ -89,7 +89,8 @@ def fetch(host, timeout, live, scheduler=False, rss=False, lan_tx=False, queues=
 def speedtest_samples(host, seconds):
     lan = ("speed_mbps", "rx_packets", "rx_bytes", "rx_queue_drops", "rx_unavailable_events",
            "rx_errors", "rx_allocation_failures", "rx_copied_packets", "tx_completed",
-           "rx_ref_queue_drops", "event_wakes", "direct_worker_tx_pending", "tx_queue_retired_descriptors")
+           "rx_ref_queue_drops", "event_wakes", "local_worker_waits", "rx_worker_peak_since_boot",
+           "direct_worker_tx_pending", "tx_queue_retired_descriptors")
     fields = {
         "lan1": lan, "lan2": lan,
         "wan": ("speed_mbps", "worker_tx", "tx_age_corrected", "tx_route_blocked", "tx_tso_deferred",

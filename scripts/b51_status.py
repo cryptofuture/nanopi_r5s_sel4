@@ -281,6 +281,9 @@ def describe_network(words):
             if lan is not None and queues in (1, 2, 4):
                 lan["rss"] = dict(active=queues > 1, rx_queues=queues,
                                   packets_per_queue=list(words[index + 1:index + 1 + queues]))
+            if lan is not None and queues in (0, 1, 2) and words[334] & (1 << (20 + port)):
+                lan["local_worker_waits"] = words[index + 3]
+                lan["rx_worker_peak_since_boot"] = [(words[index + 4] >> (i * 8)) & 255 for i in range(4)]
     if len(words) >= 348 and words[25] in (10, 11):
         for port, packed in enumerate(words[346:348], 1):
             lan = report[f"lan{port}"]

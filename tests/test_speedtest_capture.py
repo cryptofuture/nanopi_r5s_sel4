@@ -6,6 +6,26 @@ summarize = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/an
 
 
 class CaptureTests(unittest.TestCase):
+    def test_worker_pressure_reports_boot_peak_and_interval_waits(self):
+        samples = [dict(seconds=t, lan1=dict(local_worker_waits=n, rx_worker_peak_since_boot=[0, 10, peak, 0]))
+                   for t, n, peak in [(1, 5, 40), (3, 15, 128)]]
+        report = summarize(samples)
+        self.assertEqual(report["rx_worker_peak_since_boot"]["lan1.worker2"], 128)
+        self.assertEqual(report["counters"]["lan1.local_worker_waits"]["per_second"], 5)
+        self.assertNotIn("lan2.worker3", report["rx_worker_peak_since_boot"])
+
+    def test_lan_irq_rate_uses_worker_sample_times(self):
+        samples = [
+            dict(seconds=116.097, lan1=dict(rx_packets=1195170)),
+            dict(seconds=116.714, msix=dict(lan1=dict(rx_notifications=129004))),
+            dict(seconds=119.075, msix=dict(lan1=dict(rx_notifications=130307))),
+            dict(seconds=119.583, lan1=dict(rx_packets=1277426)),
+        ]
+        counters = summarize(samples)["counters"]
+        self.assertEqual(counters["lan1.rx_notifications"]["per_second"], round(1303 / 2.361, 1))
+        self.assertEqual(counters["lan1.rx_packets"]["per_second"], round(82256 / 3.486, 1))
+        self.assertNotIn("lan1.event_wakes", counters)
+
     def test_irq_and_wake_rates_have_separate_intervals(self):
         samples = [
             dict(seconds=0, wan=dict(worker_tx=dict(wake_passes=100))),

@@ -533,3 +533,235 @@ inter-core contention, NIC work and NAT. Board throughput remains open.
 R5S_ZC_USER_CACHE=1 python3 scripts/build-router-performance h4-msix out/queue-snapshot-production
 R5S_ZC_USER_CACHE=1 python3 scripts/build-router-performance h4-msix-debug out/queue-snapshot-debug
 ```
+
+## seL4 cache maintenance after the my-build run
+
+| User's speed test | Download Mbps | Upload Mbps | RTL8125 | Pool cache operations |
+|---|---:|---:|---|---|
+| `queue-snapshot-production` | 324.20 | 153.87 | MSI-X with ITS | EL0 clean, seL4 invalidate |
+| `my-build` | 370.43 | 337.24 | Polling | seL4 |
+
+These runs changed two settings. Neither establishes which change helped.
+The MSI-X path in `lan-wake-production` polls briefly after activity, then
+waits for NIC or worker notifications with a supervisor fallback. Polling
+in `my-build` does not exercise this change.
+
+Use `out/sel4-cache-production` first. Its 11 user-space ELFs, system layout
+and kernel configuration match `out/my-build` byte for byte. The kernel
+adds an opt-in branch in `doFlush` after seL4 checks the VSpace, translation
+and range. Both directions use the same three operations.
+
+| Single 1514-byte frame, no TX merging | Cache instructions | Kernel DMB + DSB before | After |
+|---|---|---:|---:|
+| Prepare replacement RX slot | 32 CVAC, 32 CIVAC | 66 | 3 |
+| Accept RX completion | 24 IVAC | 25 | 2 |
+| Publish edited frame for TX | 24 CVAC | 25 | 2 |
+
+These are instruction counts inside cache maintenance. The three kernel
+calls and the descriptor barriers remain. The [Arm memory model, D3.4](https://cs140e.sergio.bz/docs/ARMv8-Reference-Manual.pdf#page=1992)
+allows independent lines to complete out of order. Each request starts
+with `dmb sy`, retains the platform L2 hooks and completes each pass with
+`dsb sy`. The clean pass must finish before clean-invalidate starts.
+RX completion still uses invalidate only. No buffer range grows.
+
+Only complete lines starting at a 2048-byte write-back pool slot qualify.
+RX preparation requires the whole slot. Page operations, partial lines,
+merged TX pairs and non-pool mappings keep the stock implementation.
+The local kernel change has no formal verification or board results yet.
+
+```sh
+. scripts/env
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-production out/sel4-cache-production
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-debug out/sel4-cache-debug
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix out/sel4-cache-msix-production
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix-debug out/sel4-cache-msix-debug
+```
+
+Check file hashes in both directions before timing. Alternate the control
+and first candidate on the same wired port and server. Record the first
+and final ten seconds of each 60-second transfer. Then compare the two
+new production builds to isolate the effect of enabling ITS and MSI-X.
+Use a wired WAN endpoint for the gigabit target to exclude the ISP limit.
+For queue and drop counters, use the matching debug image and run
+`python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > r5s-cache-01.json`
+before starting a separate speed test. Use a fresh filename for each run.
+
+## RTL8125 RX interrupt rearming
+
+The user measured 461.05 Mbps down and 147.36 Mbps up on
+`out/sel4-cache-msix-production`. Keep this build as the control.
+The two RTL8125 providers change in `out/rx-drain-msix-production`.
+The production kernel, other nine user-space ELFs and system layout match.
+Both use GIC ITS, MSI-X and the same seL4 cache patch.
+
+The driver previously rearmed each RX interrupt before processing the
+ring. An arrival during the scan could trigger another ITS delivery while
+the driver was still polling. Following the [FriendlyARM interrupt handler](https://github.com/friendlyarm/r8125/blob/3fda70ebcba22f281ec4e3a69c355992c8823fc0/r8125_n.c#L19788-L19793)
+and [RX poll completion](https://github.com/friendlyarm/r8125/blob/3fda70ebcba22f281ec4e3a69c355992c8823fc0/r8125_n.c#L16360-L16386),
+the driver now temporarily masks the NIC's RX sources while draining.
+It acknowledges the seL4 IRQ immediately. TX interrupts stay independent.
+After an idle pass and the existing quiet interval, it rearms RX, forces
+a PCIe status read and scans the rings again before waiting. This covers
+arrivals while RX was masked. Link loss also triggers rearming.
+
+Use `out/rx-drain-msix-debug` to check RX notifications per second alongside
+RX packets, queue drops and unavailable events. A reduction in notifications
+alone does not establish a throughput gain. Verify reception after idle,
+then run a complete download and upload during capture.
+
+```sh
+. scripts/env
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix out/rx-drain-msix-production
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix-debug out/rx-drain-msix-debug
+```
+
+On the wired client, start capture before the speed test. Select each
+loaded phase with `--start` and `--end` in seconds relative to capture start.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > rx-drain-01.json
+python3 scripts/analyze-r5s-speedtest rx-drain-01.json
+```
+
+## Local NAT worker scheduling
+
+The user measured 431.77 Mbps down and 150.78 Mbps up on
+`out/rx-drain-msix-production`. The upload may have been steadier.
+One run per build cannot establish a gain from delaying RX rearm.
+
+LAN1 shares CPU 2 with forward2. LAN2 shares CPU 3 with forward3.
+Each LAN driver has higher priority than its local worker. After a burst,
+the old driver could poll for 50 µs even when the local worker had queued
+packets. The driver now ends that poll on an empty pass with local work
+pending. It still rearms RX, checks descriptors again after rearming and
+checks for concurrent TX publication before blocking. Empty RX passes
+also skip the four worker wake checks. Every pass that receives frames
+still checks for wakes after flushing pending frames.
+
+Compare `out/local-worker-msix-production` with `out/rx-drain-msix-production`.
+Only the two LAN provider ELFs changed among production protection domains.
+The kernel, interrupt configuration, DMA mappings and CPU budgets match.
+The change cannot help when the driver never sees an idle pass.
+
+With `out/local-worker-msix-debug` booted, start this capture on a LAN
+client before starting the external speed test.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > local-worker-01.json
+python3 scripts/analyze-r5s-speedtest local-worker-01.json
+```
+
+`local_worker_waits` counts early wait attempts. A pending notification
+can return immediately. `rx_worker_peak_since_boot` shows the highest
+queue depth observed at wake checks for each worker. A value of 128
+means the queue reached capacity. Check `rx_ref_queue_drops` separately
+for actual drops. Peaks persist across tests until reboot. These fields
+use spare RSS words only on one- and two-queue MSI-X configurations.
+
+```sh
+. scripts/env
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix out/local-worker-msix-production
+R5S_KERNEL_ZC_CACHE=1 python3 scripts/build-router-performance h4-msix-debug out/local-worker-msix-debug
+```
+
+## Upload losses in the local worker capture
+
+`out/local-worker-msix-debug/local-worker.json` has 478 samples over 239.7 s,
+with no missed replies or counter resets. All 119 clock samples show
+816 MHz on all cores. LAN1 reported MSI-X active. Both links ran at 1 Gbps.
+
+| Upload interval (s) | Forwarded Mbps | Busiest worker | Share of upload packets | LAN1 queue drops | Of which reference drops | LAN1 allocation misses |
+|---|---:|---:|---:|---:|---:|---:|
+| 26.103-42.230 | 182.19 | 3 | 94.55% | 9,714 | 9,544 | 3,496 |
+| 92.451-110.611 | 137.04 | 1 | 57.44% | 3,066 | 2,401 | 7,818 |
+| 217.109-233.204 | 134.37 | 1 | 89.83% | 1,981 | 1,868 | 1,870 |
+
+These short intervals include ramp-up. Rates use router byte counters.
+Worker samples alternate with queue samples, so shares use their own
+timestamps. The last download sustained 503.41 Mbps from 203.053 to
+215.102 s. All 14,761 LAN1 queue drops occurred during the three uploads.
+GMAC reported two full worker TX queues, zero TX ring stalls and zero DMA
+drops. Ownership and mapping errors stayed at zero.
+
+From 30.181 to 40.222 s, LAN1 dropped 6,892 references without any pool
+allocation misses or RX unavailable events. Worker 3 took 97.24% of uploads
+and processed 16.7k packets/s. From 219.146 to 233.204 s, worker 1 took
+94.93% and processed 11.1k packets/s. Their budgets are 300 and 220 µs
+per millisecond respectively. This points to queue pressure before GMAC.
+The capture cannot establish the number of flows, CPU budget consumption
+or time spent cleaning caches.
+
+### Single-frame WAN TX experiment
+
+`R5S_WAN_HEADER_CLEAN=1` targets the busy NAT worker. The RTL8125 writes
+the entire frame to an aligned pool slot. RX preparation and post-DMA
+invalidation stay unchanged. Only the matching direct LAN queue can supply
+an eligible reference. The worker validates ownership, generation and NAT.
+For unfragmented IPv4 with a 20-byte IP header, the last modified byte is
+Ethernet offset 51 for TCP or 41 for UDP, including checksum preparation.
+The tail remains the bytes written by RX DMA. Any future payload edits
+must keep the full clean or extend this proof.
+
+For an eligible 1514-byte upload, the worker cleans one 64-byte line
+instead of 24 and avoids one seL4 call. It uses the existing
+[clean to point of coherency](https://github.com/torvalds/linux/blob/v6.1/arch/arm64/mm/cache.S#L155-L166)
+path with `dmb ishst`, `dc cvac` and `dsb sy`. Descriptor publication,
+RX invalidation and flow affinity are unchanged. Copies, grouped sends,
+TSO, frames up to 64 bytes, length mismatches and software checksums
+retain their existing maintenance. GMAC still cleans any destination
+rewrite. The experiment changes only the four worker ELFs in each image.
+
+```sh
+. scripts/env
+R5S_KERNEL_ZC_CACHE=1 R5S_WAN_HEADER_CLEAN=1 python3 scripts/build-router-performance h4-msix out/wan-header-msix-production
+R5S_KERNEL_ZC_CACHE=1 R5S_WAN_HEADER_CLEAN=1 python3 scripts/build-router-performance h4-msix-debug out/wan-header-msix-debug
+```
+
+Compare the same client, port and test server against the local-worker build.
+Match the busiest worker and its share across trials. Check forwarded Mbps,
+reference drops per received packet and allocation failures in each upload.
+Require zero DMA, ownership and mapping errors. The images have not been
+tested on the board.
+
+```sh
+python3 scripts/read-b51-udp 10.44.1.1 --speedtest 240 > wan-header-01.json
+python3 scripts/analyze-r5s-speedtest out/local-worker-msix-debug/local-worker.json --start 217.1 --end 233.4
+```
+
+## Round-robin forwarding workers
+
+The client measured 446.62 Mbps down and 164.51 Mbps up with
+`out/wan-header-msix-production`. That single upload falls inside the
+range of the earlier debug runs. There is no matching trace for this
+measurement, so the worker assignment and losses are unknown.
+
+The new schedule tests whether a busy worker can use CPU time left idle
+by other domains. In the earlier capture, worker 1 handled 89.83% of
+packets during the last upload. Its 220 µs limit per millisecond applied
+even when worker 0 was idle.
+
+`wan-throughput-isolated-rr` sets each forwarding worker's period equal
+to its budget. [Microkit scheduling](https://docs.sel4.systems/projects/microkit/manual/latest/)
+then treats the budget as a round-robin time slice. All four workers
+stay at priority 96, below every driver and control domain. Workers 0
+and 1 share CPU 0 with 260 and 220 µs slices. Workers 2 and 3 have
+300 µs slices on CPUs 2 and 3 respectively. The build checks the priority
+ordering and that one turn per worker still fits alongside the existing
+higher-priority budgets per millisecond.
+
+This removes the individual worker CPU ceilings. A continuously runnable
+worker can consume all spare time on its core. Check latency and throughput
+with both LAN ports active as well as with one client. The original schedule
+remains the default. The paired `layout.bin` files differ only in the four
+period fields. The kernel, drivers, NAT code, IRQs and DMA mappings match.
+
+```sh
+. scripts/env
+R5S_ROUTER_SCHEDULE=wan-throughput-isolated-rr R5S_KERNEL_ZC_CACHE=1 R5S_WAN_HEADER_CLEAN=1 python3 scripts/build-router-performance h4-msix out/worker-rr-msix-production
+R5S_ROUTER_SCHEDULE=wan-throughput-isolated-rr R5S_KERNEL_ZC_CACHE=1 R5S_WAN_HEADER_CLEAN=1 python3 scripts/build-router-performance h4-msix-debug out/worker-rr-msix-debug
+```
+
+Compare three paired production runs on the same server against
+`wan-header-msix-production`. Use the two debug builds to compare
+upload packet rates per worker, LAN1 reference drops, pool misses and
+GMAC queue stalls. Boot and throughput await board testing.

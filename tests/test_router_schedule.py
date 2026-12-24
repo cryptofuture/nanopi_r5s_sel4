@@ -6,7 +6,10 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from dual_lan_profile import b51_memory, b51_rx_fits, configure_schedule, scheduling_profile
+from dual_lan_profile import (
+    RR_SCHEDULE, RR_UPLOAD_SCHEDULE, ROUTER_SCHEDULE,
+    b51_memory, b51_rx_fits, configure_schedule, scheduling_profile,
+)
 
 
 class Schedule(unittest.TestCase):
@@ -76,6 +79,53 @@ class Schedule(unittest.TestCase):
         for pd in system:
             totals[int(pd.get("cpu"))] += int(pd.get("budget"))
         self.assertEqual(totals, [970, 970, 950, 950])
+
+    def test_round_robin_only_changes_worker_periods(self):
+        system = ET.Element("system")
+        names = ["heartbeat", "health", "gmac", "wan", "lan1", "lan2", "logical_lan",
+                 "forward0", "forward1", "forward2", "forward3"]
+        domains = {name: ET.SubElement(system, "protection_domain", name=name, priority=str(priority),
+                                       budget="200", period="1000")
+                   for name, priority in zip(names, (110, 100, 105, 104, 99, 98, 97, 96, 96, 96, 96))}
+        configure_schedule(system, "wan-throughput-isolated")
+        expected = ET.fromstring(ET.tostring(system))
+        for i, quantum in enumerate(("260", "220", "300", "300")):
+            expected.find(f"protection_domain[@name='forward{i}']").set("period", quantum)
+        for _ in range(2):
+            configure_schedule(system, RR_SCHEDULE)
+            self.assertEqual(ET.tostring(system), ET.tostring(expected))
+        for name, key, value in (("forward1", "priority", "97"), ("logical_lan", "priority", "96"),
+                                 ("forward3", "period", "400"), ("lan2", "period", "650"),
+                                 ("heartbeat", "budget", "201")):
+            with self.subTest(name=name, key=key):
+                old = domains[name].get(key)
+                domains[name].set(key, value)
+                with self.assertRaises(ValueError):
+                    configure_schedule(system, RR_SCHEDULE)
+                domains[name].set(key, old)
+
+    def test_upload_schedule_gives_cpu2_worker_lan1_leftover(self):
+        upload = ROUTER_SCHEDULE[RR_UPLOAD_SCHEDULE]
+        self.assertEqual(upload["lan1"], 500)
+        self.assertEqual(upload["forward2"], 450)
+        self.assertEqual(upload["heartbeat"], 200)
+        self.assertEqual(upload["gmac"], 710)
+        system = ET.Element("system")
+        names = ["heartbeat", "health", "gmac", "wan", "lan1", "lan2", "logical_lan",
+                 "forward0", "forward1", "forward2", "forward3"]
+        domains = {name: ET.SubElement(system, "protection_domain", name=name, priority=str(priority),
+                                       budget="200", period="1000")
+                   for name, priority in zip(names, (110, 100, 105, 104, 99, 98, 97, 96, 96, 96, 96))}
+        configure_schedule(system, RR_UPLOAD_SCHEDULE)
+        self.assertEqual(domains["forward2"].get("budget"), "450")
+        self.assertEqual(domains["forward2"].get("period"), "450")
+        self.assertEqual(domains["forward2"].get("cpu"), "2")
+        totals = {core: 0 for core in range(4)}
+        for pd in system:
+            totals[int(pd.get("cpu"))] += int(pd.get("budget"))
+        self.assertLessEqual(max(totals.values()), 1000)
+        self.assertEqual(totals[2], 950)
+        self.assertEqual(totals[1], 1000)
 
     def test_profile_selection(self):
         with patch.dict(os.environ, clear=True):

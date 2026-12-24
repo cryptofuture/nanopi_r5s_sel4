@@ -82,6 +82,9 @@ fn translated_tcp_pair_matches_ordered_single_packets_and_rejects_bad_checksums(
     let mut sequential = established();
     let mut expected = [first.clone(), last.clone()];
     for packet in &mut expected { sequential.forward(Port::Lan1, packet, 4, 1500).unwrap(); }
+    for (before, after) in [&first, &last].into_iter().zip(&expected) {
+        assert_eq!(&before[50..], &after[50..]);
+    }
     let mut pair = established();
     let [mut a, mut b] = [first.clone(), last.clone()];
     assert_eq!(pair.forward_pair(Port::Lan1, [&mut a, &mut b], 4, 1500, [0; 2]), [Ok(Port::Wan); 2]);
@@ -233,6 +236,7 @@ fn incremental_nat_matches_full_checksum_on_odd_and_maximum_payloads() {
         assert_eq!(validate_ip(&request),Ok(request.len()));
         assert_eq!(request[8],63);
         assert_eq!(transport_checksum(&request,request.len()),0);
+        assert_eq!(&request[28..],payload.as_slice());
         let mut reply=udp(peer,config.address,53,u16at(&request,20),&payload,false);
         router.forward(Port::Wan,&mut reply,2,1500).unwrap();
         assert_eq!(validate_ip(&reply),Ok(reply.len()));

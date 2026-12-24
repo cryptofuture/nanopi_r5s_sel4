@@ -59,6 +59,9 @@ if gmac_nc and (not zero_copy or not wide_ring or options.get("R5S_GMAC_RING") !
 gmac_start = 0x24000000
 gmac_end = 0x24200000 if gmac_nc else 0x24100000
 writeback = options.get("R5S_ZC_CACHE") == "writeback"
+kernel_zc_cache = options.get("R5S_KERNEL_ZC_CACHE") == "1"
+if kernel_zc_cache and not (smp and wide_ring and zero_copy and writeback):
+    sys.exit("Kernel pool maintenance requires the wide-ring SMP write-back pool")
 if (writeback or "R5S_ZC_POOL_BUFFERS" in options) and not zero_copy:
     sys.exit("Write-back payloads require SMP zero-copy")
 if options.get("R5S_GMAC_RX_CHANNELS") == "2" and not zero_copy:
@@ -76,6 +79,9 @@ fast_wan = options.get("R5S_WAN_FAST_PATH") == "1"
 fast_lan = options.get("R5S_LAN_FAST_PATH") == "1"
 worker_egress = options.get("R5S_WORKER_WAN_EGRESS") == "1"
 worker_lan_egress = options.get("R5S_WORKER_LAN_EGRESS") == "1"
+wan_header_clean = options.get("R5S_WAN_HEADER_CLEAN") == "1"
+if wan_header_clean and not (writeback and fast_lan and worker_egress and options.get("R5S_ZC_TX_CHECKSUM") == "1"):
+    sys.exit("WAN header cleaning requires direct LAN RX, worker WAN TX and write-back checksum offload")
 hybrid_irq = options.get("R5S_GMAC_HYBRID_IRQ") == "1"
 if options.get("R5S_GMAC_WORKER_TX") == "1" and not (hybrid_irq and fast_wan and worker_egress):
     sys.exit("GMAC worker TX wakeups require hybrid mode and both direct WAN paths")
@@ -193,13 +199,22 @@ if smp:
                       '    paddr_t paddr = pptr_to_paddr((void *)frame_pptr);\n'
                       f'    if ({direct}) {{')
 
+    if kernel_zc_cache:
+        shutil.copyfile(root / 'patches/router/r5s_zc_cache.h',
+                        work / 'sel4/include/arch/arm/arch/machine/r5s_zc_cache.h')
+        anchor = 'static void doFlush(word_t invLabel, vptr_t start, vptr_t end, paddr_t pstart)\n{\n'
+        trace.replace(vspace, anchor,
+                      f'#define R5S_ZC_BASE {shared_pa:#x}ul\n#define R5S_ZC_BYTES {pool_size:#x}ul\n'
+                      '#include <arch/machine/l2c_310.h>\n#include <arch/machine/r5s_zc_cache.h>\n\n'
+                      + anchor + '    if (r5s_zc_flush(invLabel, start, end, pstart)) {\n        return;\n    }\n')
+
     sdk_cmd = [sys.executable, root / 'scripts/build-trace-sdk', work, '--r5s-smp', '--config', sdk_config]
     if os.environ.get('R5S_KERNEL_SIGNAL_FASTPATH') == '1':
         sdk_cmd.append('--signal-fastpath')
     trace.run(sdk_cmd, dest / 'logs/sdk.log')
     sdk = work / 'microkit/release/microkit-sdk-2.4.0'
 kernel = sdk / f'board/nanopi_r5s_trace/{sdk_config}/elf/sel4.elf'
-if options.get("R5S_ZC_USER_CACHE") == "1":
+if options.get("R5S_ZC_USER_CACHE") == "1" or wan_header_clean:
     config = (kernel.parent.parent / 'include/kernel/gen_config.h').read_text()
     if not (writeback and re.search(r'^#define CONFIG_AARCH64_USER_CACHE_ENABLE\s+1$', config, re.M)
             and re.search(r'^#define CONFIG_L1_CACHE_LINE_SIZE_BITS\s+6$', config, re.M)):

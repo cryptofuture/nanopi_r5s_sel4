@@ -5,7 +5,7 @@ Usage:
   scripts/stage-handoff OUT_DIR [OUT_DIR...]
   scripts/stage-handoff --all          # every out/** directory that has a .img
 
-Refreshes the status client in the bundled tools and writes SHA256SUMS covering the
+Refreshes the verifier and status tools and writes SHA256SUMS covering the
 image(s) plus tools.tar.gz so the website flash steps work from that folder:
 
   sha256sum -c --ignore-missing SHA256SUMS
@@ -35,18 +35,19 @@ def stage(directory: Path) -> dict:
         raise SystemExit(f'not a directory: {directory}')
     if not TOOLS.is_file():
         raise SystemExit(f'missing {TOOLS}')
-    # The published client predates the board's MSI-X status fields.
-    client = ('scripts/read-b51-udp', 'scripts/b51_status.py', 'scripts/analyze-r5s-speedtest',
-              'scripts/benchmark-router-board')
+    # Keep manifest checks and supported schedules in sync with the build.
+    refresh = ('scripts/verify-image', 'scripts/image.py', 'scripts/dual_lan_profile.py',
+               'scripts/read-b51-udp', 'scripts/b51_status.py', 'scripts/analyze-r5s-speedtest',
+               'scripts/benchmark-router-board')
     if directory == TOOLS.parent.resolve():
         raise SystemExit('cannot stage over the published tool archive')
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         archive = Path(tmp) / 'tools.tar.gz'
         with tarfile.open(TOOLS) as source, tarfile.open(archive, 'w:gz') as output:
             for item in source:
-                if item.isfile() and item.name not in client and '__pycache__' not in Path(item.name).parts:
+                if item.isfile() and item.name not in refresh and '__pycache__' not in Path(item.name).parts:
                     output.addfile(item, source.extractfile(item))
-            for name in client:
+            for name in refresh:
                 output.add(ROOT / name, arcname=name)
         archive.replace(directory / archive.name)
     entries = [(sha256(directory / 'tools.tar.gz'), 'tools.tar.gz')]

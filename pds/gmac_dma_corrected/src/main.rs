@@ -333,7 +333,10 @@ impl Driver {
       zc::note_wan_dma_completion(channel as usize,retired);
      }
      if unsafe {dma_select_tx(0)}!=0 {fatal(21);}
-     let (tx_progress,hit)=service_tx(&mut self.next_worker_tx,epoch,now,budget/2);
+     // Full datapath budget for worker WAN TX. budget/2 capped drain at 8
+     // packets/pass and filled the 64-deep worker TX queues under upload,
+     // which then dropped refs and collapsed TCP after the initial burst.
+     let (tx_progress,hit)=service_tx(&mut self.next_worker_tx,epoch,now,budget);
      processed|=tx_progress;
      tx_budget_hit|=hit;
      let rx_before=rx_remaining;
@@ -464,7 +467,7 @@ impl Driver {
      if unsafe {dma_select_rx(0)}!=0 {fatal(21);}
      notify_rx_workers();
      if rx_remaining==rx_before && tx_progress {
-      let (progress,hit)=service_tx(&mut self.next_worker_tx,epoch,now,budget/2);
+      let (progress,hit)=service_tx(&mut self.next_worker_tx,epoch,now,budget);
       processed|=progress;
       tx_budget_hit|=hit;
      }

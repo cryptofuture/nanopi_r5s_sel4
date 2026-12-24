@@ -109,7 +109,7 @@ impl Worker {
     }
 
     #[cfg(feature = "zc")]
-    fn forward_ref(&mut self, r: &mut zc::Ref, now: u64) -> bool {
+    fn forward_ref(&mut self, r: &mut zc::Ref, now: u64, source: usize) -> bool {
         if r.epoch != self.control.revision {
             self.sync(now);
         }
@@ -139,7 +139,7 @@ impl Worker {
         let ingress = if wan { Port::Wan } else { Port::Lan1 };
         let outcome = self.router.forward_with_rx_checksum(ingress, &mut buffer[14..length], now, 1500, r.meta);
         if !self.accept_ref(r, outcome) { return false; }
-        if !self.publish_ref(r, now) {
+        if !self.publish_ref(r, now, Some(source)) {
             let _ = zc::reject(zc::META_VA, r);
             return false;
         }
@@ -220,9 +220,10 @@ impl Worker {
     /// per-packet payload work. On maintenance failure the record is left
     /// unprepared and the GMAC keeps its per-packet fallback path.
     #[cfg(feature = "zc")]
-    fn prepare_wan_ref(record: &mut zc::Ref, mac: [u8; 6]) {
+    fn prepare_wan_ref(record: &mut zc::Ref, mac: [u8; 6], source: Option<usize>) {
         let Some((size, transport)) = Self::wan_ref_payload(record, mac) else { return; };
-        if zc::maintain_payload(record, zc::PayloadCache::BeforeTx(size.max(60))).is_err() {
+        let operation = zc::upload_cache_op(ID, source, record, size, transport);
+        if zc::maintain_payload(record, operation).is_err() {
             return;
         }
         Self::tx_ref_ready(record, size, transport);
@@ -412,7 +413,7 @@ impl Worker {
                 self.diagnostics[index]=self.diagnostics[index].wrapping_add(1);
                 let _ = zc::reject(zc::META_VA,&r);
                 dropped += 1;
-            } else if !self.publish_ref(&r,now) {
+            } else if !self.publish_ref(&r,now,None) {
                 let _ = zc::reject(zc::META_VA,&r);
                 dropped += 1;
             }
@@ -424,7 +425,7 @@ impl Worker {
     }
 
     #[cfg(feature = "zc")]
-    fn publish_ref(&mut self, r: &zc::Ref, now: u64) -> bool {
+    fn publish_ref(&mut self, r: &zc::Ref, now: u64, source: Option<usize>) -> bool {
         if option_env!("R5S_WORKER_LAN_EGRESS") == Some("1") && r.flags & zc::FLAG_WAN != 0 {
             let frame = unsafe { core::slice::from_raw_parts_mut(
                 (zc::POOL_VA + r.id() as usize * zc::BUFFER) as *mut u8, usize::from(r.len)) };
@@ -466,7 +467,7 @@ impl Worker {
             let refs = zc::worker_wan_refs(self.tx_lane(frame, false, now));
             let mut record = zc::Ref { meta: now as u32, ..*r };
             if let Some(mac) = self.wan_batch_route.filter(|(epoch,_)| *epoch == r.epoch).map(|(_,mac)| mac) {
-                Self::prepare_wan_ref(&mut record, mac);
+                Self::prepare_wan_ref(&mut record, mac, source);
             }
             return self.worker_tx_published(refs, zc::RefQueue::push(refs, &record) == Ok(true));
         }
@@ -668,7 +669,7 @@ impl Worker {
         for (r, accepted) in refs.iter().zip(accepted) {
             if !accepted {
                 drops += 1;
-            } else if !self.publish_ref(r, now) {
+            } else if !self.publish_ref(r, now, None) {
                 let _ = zc::reject(zc::META_VA, r);
                 drops += 1;
             }
@@ -707,7 +708,7 @@ impl Worker {
                 if r.flags & zc::FLAG_COPY == 0 {
                     r.flags &= !zc::FLAG_GRO_MASK;
                     received += 1;
-                    let rejected=u32::from(!self.forward_ref(&mut r,now));
+                    let rejected=u32::from(!self.forward_ref(&mut r,now,refs));
                     self.record_direction(r.flags & zc::FLAG_WAN!=0,1,rejected);
                     drops+=rejected;
                     continue;
