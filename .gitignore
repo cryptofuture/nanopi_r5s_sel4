@@ -1,12 +1,45 @@
+# Workspace vendor / host toolchains (not source)
 /vendor/
 /tools/
-/out/
-**/__pycache__/
+
+# Rust / Cargo
 **/target/
-*.o
-*.rlib
-*.rmeta
+**/*.rlib
+**/*.rmeta
+**/incremental/
+.rustc_info.json
+CACHEDIR.TAG
 core.*
-.mimocode/*
+
+# C / objects
+*.o
+*.a
+*.so
+*.lo
+*.la
+*.dwo
+*.d
+
+# Python
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node / frontend build
 /front/node_modules/
 /front/dist/
+/front/.vite/
+
+# Firmware workspace outputs (published images live under front/public/downloads/)
+/out/
+
+# Editor / agent
+.mimocode/
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
