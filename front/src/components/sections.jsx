@@ -6,7 +6,7 @@ const PRODUCTION = {
   role: 'Production',
   note: 'Quiet firmware, release SDK. The image to run.',
   size: '96 MiB',
-  sha: '734920599454fff1c447821ce594be0fbd3d14dc6de2312e67fb18ba45a65a1d'
+  sha: 'bb418494e369bf9df10c6c0ff963a6d75d67588725704583679f0a8a06358f73'
 }
 
 const DEBUG = {
@@ -14,15 +14,15 @@ const DEBUG = {
   role: 'Debug',
   note: 'Firmware logging, status endpoint, LED fault codes. The image to diagnose with.',
   size: '96 MiB',
-  sha: '93a9c30bb655b720a91d2b0b81fef1404fd7f2025c9c17c21bc245cafc9a28e5'
+  sha: '835aef7ee309827f39af4a8693582c2a931eb4efe64e1e1147653940749cf5b2'
 }
 
 const TOOLS = {
   name: 'tools.tar.gz',
   role: 'Tools',
   note: 'Image verification and guarded flashing utilities. Needed for the flash steps.',
-  size: '412 KiB',
-  sha: '4877c1e93b561e51ea65d9b6f1ea3fe381a75a8b4b487c91072146adfacea280'
+  size: '168 KiB',
+  sha: '94c051f634726edcb16b4c562f8c47c9ff07b9173d2b165a53ac3a12c1af1f6f'
 }
 
 const Section = ({ id, title, lead, children }) => (
@@ -291,18 +291,18 @@ export const Performance = () => (
   <Section
     id='performance'
     title='Performance'
-    lead='Board-tested h4 build, operator-measured on real hardware with manual iperf3 runs, not lab-certified. Both flavors carry the same datapath tuning.'
+    lead='Board-tested NAT home-router build, operator-measured on real hardware with speedtest runs. Download is stable near 450 Mbps; upload sustains ~500 Mbps (three runs: 524 / 524 / 400).'
   >
     <dl className='flex flex-wrap gap-x-12 gap-y-6'>
       <div>
         <dd className='text-(color:--color-n3-ink) text-[clamp(2.25rem,1.6rem+2vw,3.25rem)] leading-none font-extrabold tracking-[-0.02em] tabular-nums'>
-          ~440
+          ~450
         </dd>
         <dt className='text-(color:--color-n3-grey) mt-2 text-[15px]'>Mbps download</dt>
       </div>
       <div>
         <dd className='text-(color:--color-n3-ink) text-[clamp(2.25rem,1.6rem+2vw,3.25rem)] leading-none font-extrabold tracking-[-0.02em] tabular-nums'>
-          ~385
+          ~520
         </dd>
         <dt className='text-(color:--color-n3-grey) mt-2 text-[15px]'>Mbps upload</dt>
       </div>

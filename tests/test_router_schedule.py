@@ -104,12 +104,13 @@ class Schedule(unittest.TestCase):
                     configure_schedule(system, RR_SCHEDULE)
                 domains[name].set(key, old)
 
-    def test_upload_schedule_gives_cpu2_worker_lan1_leftover(self):
+    def test_upload_schedule_targets_cpu3_worker(self):
         upload = ROUTER_SCHEDULE[RR_UPLOAD_SCHEDULE]
-        self.assertEqual(upload["lan1"], 500)
-        self.assertEqual(upload["forward2"], 450)
         self.assertEqual(upload["heartbeat"], 200)
         self.assertEqual(upload["gmac"], 710)
+        self.assertEqual(upload["lan1"], 650)
+        self.assertEqual(upload["lan2"], 200)
+        self.assertEqual(upload["forward3"], 750)
         system = ET.Element("system")
         names = ["heartbeat", "health", "gmac", "wan", "lan1", "lan2", "logical_lan",
                  "forward0", "forward1", "forward2", "forward3"]
@@ -117,14 +118,14 @@ class Schedule(unittest.TestCase):
                                        budget="200", period="1000")
                    for name, priority in zip(names, (110, 100, 105, 104, 99, 98, 97, 96, 96, 96, 96))}
         configure_schedule(system, RR_UPLOAD_SCHEDULE)
-        self.assertEqual(domains["forward2"].get("budget"), "450")
-        self.assertEqual(domains["forward2"].get("period"), "450")
-        self.assertEqual(domains["forward2"].get("cpu"), "2")
+        self.assertEqual(domains["forward3"].get("budget"), "750")
+        self.assertEqual(domains["forward3"].get("period"), "750")
+        self.assertEqual(domains["forward3"].get("cpu"), "3")
         totals = {core: 0 for core in range(4)}
         for pd in system:
             totals[int(pd.get("cpu"))] += int(pd.get("budget"))
         self.assertLessEqual(max(totals.values()), 1000)
-        self.assertEqual(totals[2], 950)
+        self.assertEqual(totals[3], 950)
         self.assertEqual(totals[1], 1000)
 
     def test_profile_selection(self):

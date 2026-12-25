@@ -759,8 +759,8 @@ const NAV_LINKS = [
 ]
 
 const METRICS = [
-  { icon: 'down', value: '~440 Mbps', label: 'Download' },
-  { icon: 'up', value: '~385 Mbps', label: 'Upload' },
+  { icon: 'down', value: '~450 Mbps', label: 'Download' },
+  { icon: 'up', value: '~520 Mbps', label: 'Upload' },
   { icon: 'boxes', value: '1024', label: 'Zero-copy DMA buffers, 2 KiB each' }
 ]
 

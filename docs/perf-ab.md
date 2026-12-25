@@ -1,9 +1,15 @@
 # Performance A/B runbook (download / upload)
 
 This runbook ranks **board-only** levers for raising WAN download/upload past the
-h4 champion (**~440 Mbps down / ~385 Mbps up**, operator-measured). Host tests
+h4 champion (**~450 Mbps down / ~520 Mbps up**, operator-measured speedtest on
+`h4-msix-upload` / `bb418494…`, three runs: 524 / 524 / 400 upload). Host tests
 never establish wire rates. Capture hashes and `benchmark-router-board` output
 before claiming a number.
+
+Winning NAT-path fix for the upload cliff: **TCP state window 1 MiB → 16 MiB**
+in `router-core/src/nat.rs` (`TCP_STATE_WINDOW`). Delayed ACKs at 600 Mbps
+lagged more than 1 MiB and were dropped as `Drop::State`, collapsing TCP after
+~5 s. Product remains a NAT home router (`10.44.1.0/24`, only mapped flows).
 
 ## Security-tolerable kernel work
 
@@ -26,7 +32,7 @@ devices into Rust PDs, cached aliases of DMA arenas. See
 | `R5S_ZC_CACHE=nc` | **34 Mbps** upload — disqualified |
 | `R5S_DATAPATH_BATCH=32` | Lost (h2) |
 | Any `R5S_B51_TX_BATCH` change | Upload degrade |
-| `R5S_GMAC_TX_EXTRA_BATCH` 0/16/32 | Lost or unstable |
+| `R5S_GMAC_TX_EXTRA_BATCH` 0/1/8 | Lost or unstable (**32** is in the `h4-msix-upload` default) |
 | `R5S_GRO_HOLD_US` 250/500 | No gain / worse |
 | Shrink `logical_lan` / `wan` | Starves download (see `dual_lan_profile.py`) |
 | Range-batched seL4 cache-maint on B51 RX | Board-rejected twice |

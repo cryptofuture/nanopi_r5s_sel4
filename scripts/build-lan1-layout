@@ -25,7 +25,7 @@ if stage and (stage not in STAGES or repair != repair_modes['--repair=' + STAGES
     sys.exit('Stage and port selection disagree')
 mask = repair if stage else 0
 logical = bool(stage and stage != 'lan2-tx')
-routing = stage == 'dual-lan-router'
+routing = stage in ('dual-lan-router', 'wan-bridge')
 schedule = scheduling_profile(stage)
 workers = schedule in WORKER_SCHEDULES
 smp = schedule in SMP_SCHEDULES

@@ -212,7 +212,7 @@ def verify(path):
                         or manifest.get('lan_topology') != 'shared-lan1'
                         or manifest.get('wan_b51_udp_port') not in (48125, 0)
                         or (manifest.get('lan_status_version'), 'router_schedule' in manifest) not in ((3, False), (4, True), (5, True), (6, True))
-                        or ('router_schedule' in manifest and (stage != 'dual-lan-router'
+                        or ('router_schedule' in manifest and (stage not in ('dual-lan-router', 'wan-bridge')
                             or manifest['router_schedule'] not in ROUTER_SCHEDULE
                             or (manifest['lan_status_version'] in (5, 6)) != (manifest['router_schedule'] in WORKER_SCHEDULES)
                             or (manifest['lan_status_version'] == 6) != bool(manifest.get('zc_enabled'))))
@@ -229,7 +229,7 @@ def verify(path):
                         raise ValueError('Invalid zero-copy pool mapping')
                 if 'tx_ipv4_checksum_requested' in manifest:
                     offloads = manifest['tx_ipv4_checksum_requested']
-                    if (stage != 'dual-lan-router' or not isinstance(offloads, list) or not offloads
+                    if (stage not in ('dual-lan-router', 'wan-bridge') or not isinstance(offloads, list) or not offloads
                             or offloads != [p for p in ('wan','lan1','lan2') if p in offloads]):
                         raise ValueError('Invalid IPv4 transmit checksum request')
                 if 'tso_requested' in manifest:

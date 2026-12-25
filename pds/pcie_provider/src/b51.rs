@@ -76,6 +76,20 @@ const BUFFER_OFFSET: usize = DESC_BYTES.next_multiple_of(4096);
 const _: () = assert!(BUFFER_OFFSET + BUFFER_BYTES <= if WIDE_RING { 0x300000 } else { 0x100000 });
 const EXTENDED_TX: bool = cfg!(feature = "tx-no-close");
 type B51Dma<I> = PackedDma<I, SLOTS, EXTENDED_TX, RX_QUEUES, TX_QUEUES>;
+
+#[cfg(feature = "zc")]
+fn pool_ref_from_bus<I: Registers>(dma: &B51Dma<I>, bus: u64) -> Option<crate::zc::Ref> {
+    // SAFETY-free: mapping bus→PA→pool id is pure pointer arithmetic on
+    // metadata; the returned `Ref` is the ownership ticket, not a slice.
+    let pa = dma.external_physical(bus).ok()?;
+    let offset = pa.checked_sub(crate::zc::POOL_PA)?;
+    if offset >= crate::zc::POOL_BYTES as u64 || offset % crate::zc::BUFFER as u64 != 0 {
+        return None;
+    }
+    let id = (offset / crate::zc::BUFFER as u64) as u32;
+    let (state, generation) = crate::zc::status(crate::zc::META_VA, id);
+    (state == crate::zc::RX_DMA).then(|| crate::zc::Ref::new(id, generation))
+}
 const BUFFER_BYTES: usize = SLOTS * (RX_QUEUES + TX_QUEUES) * crate::ring::BUFFER;
 const OWN: u32 = 1 << 31;
 const RSS_CTRL: u64 = 0x4500;
@@ -1833,17 +1847,7 @@ fn serve<I: Registers>(
                                 pool_received = true;
                                 if RX_QUEUES > 1 { status(280 + queue_id).fetch_add(1, Relaxed); }
                                 stats.received(length);
-                                // The reference is reconstructed from the buffer address
-                                // and its current ownership generation.
-                                let r = dma.external_physical(bus).ok().and_then(|pa| {
-                                    let offset = pa.checked_sub(crate::zc::POOL_PA)?;
-                                    if offset >= crate::zc::POOL_BYTES as u64
-                                        || offset % crate::zc::BUFFER as u64 != 0 { return None; }
-                                    let id = (offset / crate::zc::BUFFER as u64) as u32;
-                                    let (state, generation) = crate::zc::status(crate::zc::META_VA, id);
-                                    (state == crate::zc::RX_DMA).then(|| crate::zc::Ref::new(id, generation))
-                                });
-                                let Some(mut r) = r else {
+                                let Some(mut r) = pool_ref_from_bus(dma, bus) else {
                                     crate::zc::count(crate::zc::META_VA, crate::zc::C_OWNERSHIP_ERRORS);
                                     status(36).fetch_add(1, Relaxed);
                                     ring.arm_rx_external(dma, slot, None).map_err(|_| 171u32)?;
@@ -1851,9 +1855,8 @@ fn serve<I: Registers>(
                                 };
                                 zc::maintain_payload(&r, zc::PayloadCache::AfterRx(length)).map_err(|_| 171u32)?;
                                 let buffer = unsafe {
-                                    core::slice::from_raw_parts(
-                                        (crate::zc::POOL_VA + r.id() as usize * crate::zc::BUFFER) as *const u8,
-                                        crate::zc::BUFFER)
+                                    // SAFETY: `r` owns this pool slot until publish/reject.
+                                    zc::pool_frame(r.id(), zc::BUFFER)
                                 };
                                 let verified = if rx_checksum_requested() && length >= 34
                                     && buffer[12..15] == [8, 0, 0x45] {

@@ -1,4 +1,6 @@
 pub const MAC: [u8; 6] = [2, 0x52, 0x35, 0x53, 0, 2];
+/// Switch ports: 0=LAN1, 1=LAN2, 2=WAN (WAN only when `R5S_WAN_BRIDGE`).
+pub const PORTS: usize = 3;
 const LOCAL_HASH: bool = match option_env!("R5S_BRIDGE_LOCAL_HASH") {
     Some(value) => matches!(value.as_bytes(), b"1"),
     None => false,
@@ -9,14 +11,14 @@ struct Entry { mac: [u8; 6], port: usize, until: u64 }
 
 pub struct Bridge {
     learned: [Option<Entry>; 64],
-    last_source: [usize; 2],
+    last_source: [usize; PORTS],
     recent: [(u64, u64); 32],
     next: usize,
 }
 
 impl Bridge {
     pub const fn new() -> Self {
-        Self { learned: [None; 64], last_source: [0; 2], recent: [(0, 0); 32], next: 0 }
+        Self { learned: [None; 64], last_source: [0; PORTS], recent: [(0, 0); 32], next: 0 }
     }
 
     pub fn destination(&self, mac: &[u8], links: u8, now: u64) -> u8 {
@@ -30,8 +32,12 @@ impl Bridge {
             .map(|entry| (entry.port, entry.until))
     }
 
+    /// `links` is a bitmask of active ports (bit0=LAN1, bit1=LAN2, bit2=WAN).
+    /// Returns `(local_delivery, egress_mask_without_ingress)`.
     pub fn receive(&mut self, port: usize, frame: &[u8], links: u8, now: u64) -> Option<(bool, u8)> {
-        if port > 1 || links & (1 << port) == 0 || !(14..=1514).contains(&frame.len()) { return None; }
+        if port >= PORTS || links & (1 << port) == 0 || !(14..=1514).contains(&frame.len()) {
+            return None;
+        }
         let dst = &frame[..6];
         let src: [u8; 6] = frame[6..12].try_into().unwrap();
         if src == MAC || src == [0; 6] || src[0] & 1 != 0 || dst[..5] == [1, 0x80, 0xc2, 0, 0] {
@@ -40,7 +46,7 @@ impl Bridge {
         let egress = if dst == MAC || (dst[0] & 1 != 0 && dst != [255; 6]) { 0 }
                      else { self.destination(dst, links, now) & !(1 << port) };
         // Router-addressed frames are never entered into the reflection history.
-        if links == 3 && (LOCAL_HASH || dst != MAC) {
+        if links.count_ones() == 2 && (LOCAL_HASH || dst != MAC) {
             let hash = frame.iter().fold(0xcbf29ce484222325u64,
                 |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3));
             if self.recent.iter().any(|&(previous, until)| previous == hash && until > now) {
@@ -56,7 +62,7 @@ impl Bridge {
     }
 
     pub fn learn_source(&mut self, port: usize, src: [u8; 6], links: u8, now: u64) {
-        if port > 1 || links & (1 << port) == 0 || src == MAC || src == [0; 6] || src[0] & 1 != 0 {
+        if port >= PORTS || links & (1 << port) == 0 || src == MAC || src == [0; 6] || src[0] & 1 != 0 {
             return;
         }
         let last = self.last_source[port];
@@ -94,6 +100,26 @@ fn learns_moves_ages_and_filters_reflections() {
     assert_eq!(bridge.destination(&frame[6..12], 3, 300_101), 3);
     bridge.link_down(1);
     assert_eq!(bridge.destination(&frame[6..12], 3, 101), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn wan_port_learn_and_forward_without_nat() {
+    let mut bridge = Bridge::new();
+    // links = LAN1|LAN2|WAN = 0b111
+    let links = 7u8;
+    let mut frame = [0; 64];
+    // Unicast from WAN host 02:00:00:00:00:99 to LAN1 host 02:00:00:00:00:11
+    frame[..6].copy_from_slice(&[2, 0, 0, 0, 0, 0x11]);
+    frame[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0x99]);
+    // Unknown dest: flood to LAN1+LAN2
+    assert_eq!(bridge.receive(2, &frame, links, 10), Some((false, 0b011)));
+    // Learned WAN source; unicast to it from LAN1 goes out WAN only
+    frame[..6].copy_from_slice(&[2, 0, 0, 0, 0, 0x99]);
+    frame[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0x11]);
+    assert_eq!(bridge.receive(0, &frame, links, 11), Some((false, 0b100)));
+    // Port 3 is invalid
+    assert_eq!(bridge.receive(3, &frame, links, 12), None);
 }
 
 #[cfg(test)]

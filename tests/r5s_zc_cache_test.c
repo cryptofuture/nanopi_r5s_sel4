@@ -73,9 +73,15 @@ int main(void)
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 62, pa));
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va + 1, va + 63, pa));
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va - 1, pa));
-    assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 2111, pa));
+    /* Two 2 KiB slots: inclusive span 4095 is the pair maximum. */
+    length = 4096;
+    assert(r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 4095, pa));
+    assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 4096, pa));
+    assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 4111, pa));
+    assert(!r5s_zc_flush(ARMVSpaceCleanInvalidate_Data, va, va + 4095, pa));
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 63, pa + 64));
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 63, pa - 2048));
     assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 63, pa + R5S_ZC_BYTES));
-    assert(count == 0);
+    assert(!r5s_zc_flush(ARMVSpaceInvalidate_Data, va, va + 4095, pa + R5S_ZC_BYTES - 2048));
+    assert(count != 0);
 }

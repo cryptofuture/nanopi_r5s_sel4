@@ -7,6 +7,10 @@ const SHARED_UDP_IDLE_MS: u64 = 30_000;
 const SHARED_ICMP_IDLE_MS: u64 = 10_000;
 const SHARED_TCP_MSL_MS: u64 = 15_000;
 const SHARED_TCP_CLOSE_MS: u64 = 2 * SHARED_TCP_MSL_MS;
+/// TCP seq/ack tolerance for established flows. 1 MiB (~13 ms at 600 Mbps)
+/// dropped delayed ACKs under high-BDP upload (`Drop::State` → cwnd collapse).
+/// 16 MiB covers ~210 ms at 600 Mbps (delayed ACK + reordering).
+const TCP_STATE_WINDOW: i32 = 16 * 1024 * 1024;
 
 fn reuse_delay(shared_lan: bool, protocol: u8) -> u64 {
     if !shared_lan { return 120_000; }
@@ -348,7 +352,14 @@ impl Router {
    } else {
     if flags&0x14==0 || flags&2!=0 {return Err(Drop::State);}
     let (next,other)=if port==Port::Wan {(f.remote_next,f.local_next)}else{(f.local_next,f.remote_next)};
-    if seq.wrapping_sub(next) as i32>1048576 || (seq.wrapping_sub(next) as i32)< -1048576 || (flags&0x10!=0 && ((ack.wrapping_sub(other) as i32)>0 || (ack.wrapping_sub(other) as i32)< -1048576)) {return Err(Drop::State);}
+    // ACK may lag `other` by a full delayed-ACK interval at line rate; only
+    // wild jumps (or ACK of unseen data) are invalid.
+    if seq.wrapping_sub(next) as i32 > TCP_STATE_WINDOW
+        || (seq.wrapping_sub(next) as i32) < -TCP_STATE_WINDOW
+        || (flags&0x10!=0 && ((ack.wrapping_sub(other) as i32)>0
+            || (ack.wrapping_sub(other) as i32)< -TCP_STATE_WINDOW)) {
+        return Err(Drop::State);
+    }
    }
    if f.stage>=2 {
     let next=seq.wrapping_add(data as u32).wrapping_add(u32::from(flags&1!=0));
@@ -393,7 +404,7 @@ impl Router {
   let q=&mut p[28..len];
   if u16at(q,2)<if proto==6 {40}else{28} {return Err(Drop::Malformed);}
   if proto==17 && u16at(q,24) as usize!=u16at(q,2) as usize-20 {return Err(Drop::Malformed);}
-  if proto==6 && ((ipat(q,24).wrapping_sub(f.local_next) as i32)>1048576 || (ipat(q,24).wrapping_sub(f.local_next) as i32)< -1048576) {return Err(Drop::State);}
+  if proto==6 && ((ipat(q,24).wrapping_sub(f.local_next) as i32)>TCP_STATE_WINDOW || (ipat(q,24).wrapping_sub(f.local_next) as i32)< -TCP_STATE_WINDOW) {return Err(Drop::State);}
   let checksum_offset=match proto {6=>36,17=>26,_=>22};
   if q.len()>=checksum_offset+2 {
    let old=u16at(q,checksum_offset);

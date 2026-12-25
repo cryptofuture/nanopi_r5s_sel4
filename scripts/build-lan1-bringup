@@ -117,7 +117,7 @@ if stage:
     manifest['policy_sha256'] = sha256(policy)
     if os.environ.get('R5S_LAN_B51_UDP') == '1':
         manifest['lan_b51_udp_port'] = 48125
-    if stage == 'dual-lan-router':
+    if stage in ('dual-lan-router', 'wan-bridge'):
         workers = schedule in WORKER_SCHEDULES
         zero_copy = workers and options.get("R5S_ZERO_COPY") != "0"
         manifest.update(lan_status_version=6 if zero_copy else 5 if workers else 4, router_schedule=schedule)

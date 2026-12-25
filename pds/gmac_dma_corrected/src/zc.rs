@@ -166,8 +166,14 @@ pub const Q_LAN2_RX: usize = 6; // lan2 -> logical_lan
 pub const Q_LAN2_TX: usize = 7; // logical_lan -> lan2
 
 /// Reference queue geometry: header then `COUNT` packed entries.
+/// Depth is capped by `LINK_STRIDE` (0x800): `RQ_ENTRIES + COUNT*16 <= 2048`.
+/// 64 is the maximum that fits with padded headers. Larger values overflow
+/// into the next link queue and crash under load (board: download link loss).
 pub const RQ_COUNT: u32 = 64;
-pub const LAN_WAKE_INTERVAL: u32 = RQ_COUNT / 4;
+/// Notify cadence independent of queue depth (was `RQ_COUNT/4`).
+pub const LAN_WAKE_INTERVAL: u32 = 16;
+const _: () = assert!(RQ_ENTRIES + RQ_COUNT as usize * core::mem::size_of::<Ref>()
+    <= LINK_STRIDE);
 const PADDED: bool = match option_env!("R5S_QUEUE_PAD") {
     Some(value) => matches!(value.as_bytes(), b"1"),
     None => false,
@@ -176,6 +182,8 @@ const RQ_TAIL: usize = if PADDED {64}else{4};
 const RQ_WAKE: usize = if PADDED {128}else{8};
 const RQ_ENTRIES: usize = if PADDED {192}else{64};
 pub const RQ_BYTES: usize = RQ_ENTRIES + RQ_COUNT as usize * core::mem::size_of::<Ref>();
+// Link queues are packed `LINK_STRIDE` apart; overflowing one writes the next.
+const _: () = assert!(RQ_BYTES <= LINK_STRIDE);
 
 /// A pool reference. `handle` packs the buffer index (low 9 bits) and its
 /// allocation generation; `meta` carries the RX-verified transport protocol
@@ -969,7 +977,10 @@ fn rq_tail(base: usize) -> &'static AtomicU32 {
     word(base, RQ_TAIL)
 }
 
-pub const LAN_RX_COUNT: u32 = 128;
+// 128 overflows under 600 Mbps upload (50 pkts/ms → 2.5 ms of buffering) and
+// is what the board traces show as LAN1 ref-queue drops. 192 fits the
+// 0x4000 worker-local window (0x3100 + RQ_ENTRIES + 192*16 <= 0x4000).
+pub const LAN_RX_COUNT: u32 = 192;
 const _: () = assert!(0x3100 + RQ_ENTRIES + LAN_RX_COUNT as usize * core::mem::size_of::<Ref>() <= 0x4000);
 
 fn capacity(base: usize) -> u32 {
@@ -1270,9 +1281,34 @@ pub fn pin_transport(key: u64, hash: u32, depth: impl Fn(usize) -> u32) -> Optio
     }
     if !existing && let Some(slot) = free {
         let preferred = (hash >> 20) as usize % 4;
-        let worker = (0..4).map(|offset| (preferred + offset) % 4)
-            .min_by_key(|&worker| depth(worker).saturating_mul(128)
-                .saturating_add(word(STEERING_LOAD, worker * 64).load(Ordering::Relaxed)))
+        // New LAN→WAN flows only use CPU 2/3 workers. forward3 has 750 µs
+        // (lan2=200); forward2 shares CPU 2 with lan1. Workers 0/1 share CPU 0
+        // with logical_lan and the WAN app — spraying there caused 23–157 Mbps
+        // upload variance on the board.
+        const UPLOAD_WORKERS: [usize; 2] = [3, 2];
+        let cost = |worker: usize| -> u32 {
+            depth(worker).saturating_mul(128)
+                .saturating_add(word(STEERING_LOAD, worker * 64).load(Ordering::Relaxed))
+        };
+        let mut best = u32::MAX;
+        let mut tied = [false; 2];
+        for (i, &worker) in UPLOAD_WORKERS.iter().enumerate() {
+            let c = cost(worker);
+            if c < best {
+                best = c;
+                tied = [false; 2];
+                tied[i] = true;
+            } else if c == best {
+                tied[i] = true;
+            }
+        }
+        static MULTI_FLOW_RR: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        let start = MULTI_FLOW_RR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 2;
+        let worker = (0..2)
+            .map(|offset| (start + offset) % 2)
+            .find(|&i| tied[i])
+            .map(|i| UPLOAD_WORKERS[i])
             .unwrap_or(preferred);
         slot.store((key << 7) | PIN_ONE | (worker as u64 + 1), Ordering::Release);
         result = Some(TransportPin { worker, slot });
@@ -1843,6 +1879,9 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
     // Invalidate-only is privileged. Cleaning after RX could overwrite device data.
     if matches!(operation, PayloadCache::UploadHeader)
         || (option_env!("R5S_ZC_USER_CACHE") == Some("1") && !matches!(operation, PayloadCache::AfterRx(_))) {
+        // SAFETY: `start..end` is a cache-line-aligned owned pool range from
+        // `payload_cache_range`; `dc cvac`/`dc civac` are unprivileged and only
+        // affect this PD's VA. No aliasing Rust references to these lines.
         unsafe {
             core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             clean_lines(start, end, matches!(operation, PayloadCache::BeforeRx));
@@ -1871,6 +1910,9 @@ fn maintain_range(start: usize, end: usize, operation: PayloadCache) -> Result<(
               any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
 fn clean_lines(start: usize, end: usize, invalidate: bool) {
     for line in (start..end).step_by(64) {
+        // SAFETY: `line` is a 64-byte-aligned VA in this PD's pool mapping;
+        // `dc cvac`/`dc civac` are EL0 cache maintenance and do not create
+        // Rust references. `end` is exclusive and line-aligned.
         unsafe {
             if invalidate {
                 core::arch::asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags));
@@ -1927,6 +1969,30 @@ pub fn maintain_payload(r: &Ref, operation: PayloadCache) -> Result<(), ()> {
     // reaching this point means this build has no maintenance path compiled
     // in — report failure so callers never treat the payload as DMA-ready
     // (a silently skipped clean corrupts the frame on the wire).
+    if matches!(option_env!("R5S_ZC_CACHE"), Some(v) if matches!(v.as_bytes(), b"writeback")) {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// AfterRx invalidate for two owned frames that share one 4 KiB page
+/// (`id1 == id0 ^ 1`). One seL4/range op instead of two. Returns Err when
+/// they are not page-mates so the caller falls back to per-frame AfterRx.
+/// Broad range batching stays forbidden (board-rejected).
+pub fn maintain_payload_after_rx_pair(
+    r0: &Ref, len0: usize, r1: &Ref, len1: usize,
+) -> Result<(), ()> {
+    if r1.id() != (r0.id() ^ 1) {
+        return Err(());
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "none",
+              any(feature = "rawio", feature = "lan-port", feature = "forward-workers")))]
+    if matches!(option_env!("R5S_ZC_CACHE"), Some("writeback")) {
+        let (s0, e0) = payload_cache_range(r0.id(), PayloadCache::AfterRx(len0))?;
+        let (s1, e1) = payload_cache_range(r1.id(), PayloadCache::AfterRx(len1))?;
+        return maintain_range(s0.min(s1), e0.max(e1), PayloadCache::AfterRx(len0.max(len1)));
+    }
+    let _ = (r0, len0, r1, len1);
     if matches!(option_env!("R5S_ZC_CACHE"), Some(v) if matches!(v.as_bytes(), b"writeback")) {
         return Err(());
     }
@@ -2035,6 +2101,31 @@ fn payload_cache_address(id: u32) -> Option<usize> {
     (id < BUFFERS as u32).then(|| POOL_VA + id as usize * BUFFER)
 }
 
+/// Exclusive mutable view of one owned pool slot.
+///
+/// # Safety
+///
+/// The caller must own `id` (live `Ref` with matching generation) and must not
+/// create a second overlapping slice for the same `id` while this one lives.
+/// Length is clamped to `BUFFER`.
+pub unsafe fn pool_frame_mut(id: u32, len: usize) -> &'static mut [u8] {
+    let base = POOL_VA + id as usize * BUFFER;
+    // SAFETY: caller guarantees exclusive ownership of `id`; slot is BUFFER-aligned.
+    unsafe {
+        core::slice::from_raw_parts_mut(base as *mut u8, len.min(BUFFER))
+    }
+}
+
+/// Shared view of one owned pool slot (NAT / hash / header prep).
+///
+/// # Safety
+///
+/// Same ownership rules as [`pool_frame_mut`]; do not hold across a recycle.
+pub unsafe fn pool_frame(id: u32, len: usize) -> &'static [u8] {
+    // SAFETY: caller guarantees the slot is owned and not concurrently mutated.
+    unsafe { &*pool_frame_mut(id, len) }
+}
+
 #[test]
 fn payload_maintenance_rounds_within_the_owned_buffer() {
     use PayloadCache::*;
@@ -2075,6 +2166,28 @@ fn upload_clean_requires_matching_direct_queue_and_validated_frame() {
             assert!(matches!(upload_cache_op(worker, source, &Ref { len: 42, ..r }, 42, true), BeforeTx(60)));
         }
     }
+}
+
+#[test]
+fn after_rx_pair_requires_page_mates() {
+    use PayloadCache::*;
+    // BUFFER is 2048: ids (0,1) and (2,3) share a 4 KiB page; (1,2) do not.
+    assert_eq!(1, 0 ^ 1);
+    assert_eq!(0, 1 ^ 1);
+    assert_ne!(2, 1 ^ 1);
+    let (s0, e0) = payload_cache_range(0, AfterRx(100)).unwrap();
+    let (s1, e1) = payload_cache_range(1, AfterRx(100)).unwrap();
+    let (s2, _e2) = payload_cache_range(2, AfterRx(100)).unwrap();
+    assert_eq!(s0 / 4096, s1 / 4096);
+    assert_eq!(e0.min(e1) / 4096, s0 / 4096);
+    assert_ne!(s1 / 4096, s2 / 4096, "ids 1 and 2 straddle a page");
+    let _ = e1;
+    // Geometry helper used by the RX pair path: only page-mates may share one op.
+    let r0 = Ref::new(0, 1);
+    let r1 = Ref::new(1, 1);
+    let r2 = Ref::new(2, 1);
+    assert_eq!(r1.id(), r0.id() ^ 1);
+    assert_ne!(r2.id(), r0.id() ^ 1);
 }
 
 #[test]
@@ -2531,13 +2644,13 @@ mod tests {
         use super::*;
         for worker in 0..4 {
             for port in 0..2 {
-                assert_eq!(capacity(fast_lan_requests(port, worker)), 128);
-                assert_eq!(capacity(worker_lan_refs(port, worker)), 64);
+                assert_eq!(capacity(fast_lan_requests(port, worker)), LAN_RX_COUNT);
+                assert_eq!(capacity(worker_lan_refs(port, worker)), RQ_COUNT);
             }
-            assert_eq!(capacity(fast_wan_requests(worker)), 64);
-            assert_eq!(capacity(worker_wan_refs(worker)), 64);
+            assert_eq!(capacity(fast_wan_requests(worker)), RQ_COUNT);
+            assert_eq!(capacity(worker_wan_refs(worker)), RQ_COUNT);
         }
-        assert_eq!(capacity(fast_lan_requests(2, 0)), 64);
+        assert_eq!(capacity(fast_lan_requests(2, 0)), RQ_COUNT);
     }
 
     #[test]

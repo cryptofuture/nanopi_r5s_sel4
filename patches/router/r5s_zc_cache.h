@@ -13,17 +13,23 @@ _Static_assert((R5S_ZC_BASE | R5S_ZC_BYTES) % 2048 == 0, "Partial R5S pool slot"
 
 static inline bool_t r5s_zc_flush(word_t label, vptr_t start, vptr_t end, paddr_t pstart)
 {
-    /* doFlush uses an inclusive end. Leave partial lines and cross-slot requests to seL4. */
+    /* doFlush uses an inclusive end. Allow one or two 2 KiB pool slots
+     * (same-page AfterRx pair). Partial lines, unaligned starts, and larger
+     * spans stay on the stock seL4 path. CleanInvalidate remains a single
+     * full slot (BeforeRx re-arm). */
     if ((label != ARMVSpaceClean_Data && label != ARMVSpaceInvalidate_Data &&
          label != ARMVSpaceCleanInvalidate_Data) ||
         pstart < R5S_ZC_BASE || pstart - R5S_ZC_BASE >= R5S_ZC_BYTES ||
-        ((start | pstart) & 2047) || (end & 63) != 63 || end < start || end - start >= 2048 ||
+        ((start | pstart) & 2047) || (end & 63) != 63 || end < start || end - start >= 4096 ||
         (label == ARMVSpaceCleanInvalidate_Data && end - start != 2047)) {
         return false;
     }
 
     word_t span = end - start;
     paddr_t last = pstart + span;
+    if (last < pstart || last - R5S_ZC_BASE >= R5S_ZC_BYTES) {
+        return false;
+    }
     /* Independent lines within one pass can overlap. Complete each pass before changing phase. */
     dmb();
     if (label == ARMVSpaceInvalidate_Data) {

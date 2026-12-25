@@ -110,10 +110,12 @@ impl Worker {
 
     #[cfg(feature = "zc")]
     fn forward_ref(&mut self, r: &mut zc::Ref, now: u64, source: usize) -> bool {
+        let wan_bridge = option_env!("R5S_WAN_BRIDGE") == Some("1");
         if r.epoch != self.control.revision {
             self.sync(now);
         }
-        if r.epoch != self.control.revision || self.control.wan.is_none() {
+        // L2 bridge does not need a WAN IP route; only epoch must match.
+        if r.epoch != self.control.revision || (!wan_bridge && self.control.wan.is_none()) {
             let index=if r.epoch!=self.control.revision {6} else {7};
             self.diagnostics[index]=self.diagnostics[index].wrapping_add(1);
             let _ = zc::reject(zc::META_VA, r);
@@ -130,11 +132,12 @@ impl Worker {
             return false;
         }
         let buffer = unsafe {
-            core::slice::from_raw_parts_mut(
-                (zc::POOL_VA + r.id() as usize * zc::BUFFER) as *mut u8,
-                zc::BUFFER,
-            )
+            // SAFETY: `r` is a live owned pool ref; slot is BUFFER bytes at POOL_VA.
+            zc::pool_frame_mut(r.id(), zc::BUFFER)
         };
+        if wan_bridge {
+            return self.forward_l2(r, now, &buffer[..length]);
+        }
         let wan = r.flags & zc::FLAG_WAN != 0;
         let ingress = if wan { Port::Wan } else { Port::Lan1 };
         let outcome = self.router.forward_with_rx_checksum(ingress, &mut buffer[14..length], now, 1500, r.meta);
@@ -146,12 +149,43 @@ impl Worker {
         true
     }
 
+    /// Transparent L2 switch (no NAT, no IP rewrite). LAN↔WAN only for the
+    /// bridge test image; checksums stay end-to-end valid.
+    #[cfg(feature = "zc")]
+    fn forward_l2(&mut self, r: &mut zc::Ref, now: u64, frame: &[u8]) -> bool {
+        let from_wan = r.flags & zc::FLAG_WAN != 0;
+        let mut record = zc::Ref { meta: now as u32, ..*r };
+        if from_wan {
+            // WAN → LAN1: do not rewrite addresses; mark validated so TX offload
+            // can run if the frame already has a correct L4 checksum.
+            let port = 0usize;
+            record.flags |= zc::FLAG_NAT_VALIDATED;
+            let refs = zc::worker_lan_refs(port, self.tx_lane(frame, true, now));
+            if zc::publish_worker_lan_tx(refs, || zc::RefQueue::push(refs, &record) == Ok(true)) {
+                self.pending_lan_ports |= 1 << port;
+                return true;
+            }
+            return self.hold_lan(*r);
+        }
+        // LAN → WAN: keep original Ethernet/IP; FLAG_WAN_READY skips dest rewrite.
+        record.flags |= zc::FLAG_NAT_VALIDATED | zc::FLAG_WAN_READY | zc::FLAG_WAN_TRANSPORT_READY;
+        if zc::maintain_payload(&record, zc::PayloadCache::BeforeTx(frame.len().max(60))).is_err() {
+            return false;
+        }
+        let refs = zc::worker_wan_refs(self.tx_lane(frame, false, now));
+        self.worker_tx_published(refs, zc::RefQueue::push(refs, &record) == Ok(true))
+    }
+
     #[cfg(feature = "zc")]
     fn worker_tx_published(&mut self, refs: usize, published: bool) -> bool {
         if published {
             self.pending_wan_lanes |= zc::wan_lane_bit(refs);
         } else {
             zc::count(zc::META_VA, zc::WORKER_TX_FULL);
+            // Kick GMAC so a full queue drains instead of staying full.
+            if zc::WORKER_TX_EVENT_DRIVEN {
+                sel4_microkit::Channel::new(1).notify();
+            }
         }
         published
     }
@@ -469,7 +503,12 @@ impl Worker {
             if let Some(mac) = self.wan_batch_route.filter(|(epoch,_)| *epoch == r.epoch).map(|(_,mac)| mac) {
                 Self::prepare_wan_ref(&mut record, mac, source);
             }
-            return self.worker_tx_published(refs, zc::RefQueue::push(refs, &record) == Ok(true));
+            if self.worker_tx_published(refs, zc::RefQueue::push(refs, &record) == Ok(true)) {
+                return true;
+            }
+            // Drop on WAN TX full. Do not hold-and-retry: that reorders TCP
+            // and collapses upload after the queue first fills (~6 s at 600 Mbps).
+            return false;
         }
         zc::RefQueue::push(forward_shared::result_ref(ID), r) == Ok(true)
     }
@@ -867,10 +906,9 @@ impl Handler for Worker {
                     pending[index] = zc::RefQueue::depth(*refs).unwrap_or(0);
                 }
             }
-            // Adaptive per-round quantum (the service_tx idiom): a single
-            // deep route drains quickly while several runnable routes share
-            // the pass fairly.
-            let quantum = if pending.iter().filter(|&&depth| depth != 0).count() > 1 { 8 } else { 32 };
+            // Always 32: upload+ACK presents multiple routes (LAN + WAN) and
+            // the old multi-route quantum of 8 capped drain well below wire rate.
+            let quantum = 32;
             for _ in 0..pending.iter().copied().max().unwrap_or(0).div_ceil(quantum) {
                 let mut progress = false;
                 for step in 0..routes.len() {

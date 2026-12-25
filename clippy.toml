@@ -1,0 +1,11 @@
+# Adapted from BeautifulRust (MIT) — https://github.com/morganlinton/BeautifulRust
+# Embedded seL4 PDs are no_std with deliberate DMA/volatile access. Keep the
+# API-shape and panic rules; relax documentation and cast lints that fight
+# register/DMA code. First-party crates only (not vendor/).
+
+max-fn-params-bools = 0
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+# DMA, MMIO, and descriptor bitfields need integer casts.
+allow-unwrap-in-const-fn = true

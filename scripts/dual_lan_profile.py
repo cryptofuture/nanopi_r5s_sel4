@@ -10,12 +10,14 @@ STAGES = {
     "dual-lan-dhcp": "both",
     "wan-dhcp": "both",
     "dual-lan-router": "both",
+    # L2 WAN bridge test: no ipv4-nat, no LAN DHCP (WAN-subnet clients).
+    "wan-bridge": "both",
 }
 
 
 def services(stage):
     result = ["wan-b51-status", "lan2-tx-diagnostic" if stage == "lan2-tx" else "lan-ethernet"]
-    if stage not in ("lan1-rx", "lan2-tx"):
+    if stage not in ("lan1-rx", "lan2-tx", "wan-bridge"):
         result.append("lan-arp-icmp")
     if STAGES[stage] == "both":
         result.append("lan-bridge")
@@ -66,7 +68,7 @@ def valid_fallback(address):
 
 
 def valid_tso_request(requested, ipv6, stage):
-    return (stage == 'dual-lan-router' and isinstance(requested, list) and bool(requested)
+    return (stage in ('dual-lan-router', 'wan-bridge') and isinstance(requested, list) and bool(requested)
             and requested == [p for p in ('wan', 'lan1', 'lan2') if p in requested]
             and type(ipv6) is bool)
 
@@ -115,14 +117,14 @@ ROUTER_SCHEDULE["wan-throughput-isolated"] = {
     **ROUTER_SCHEDULE["wan-throughput"], "health": 90,
 }
 ROUTER_SCHEDULE[RR_SCHEDULE] = ROUTER_SCHEDULE["wan-throughput-isolated"].copy()
-# Upload sustain candidate. Cutting lan1 to 500 µs gives the CPU 2 local
-# worker 150 µs more under LAN1 RX load (board: 102→154 Mbps upload).
-# heartbeat/gmac are pinned: a later experiment left heartbeat=60 in the
-# system description (configure_schedule only writes keys present in the
-# profile) and that image failed to run on hardware.
+# Upload sustain: the busy LAN1→WAN worker is forward3 on CPU 3 beside lan2.
+# Board: RR-only 463/194; cache+pair still ~480/150. The 300 µs worker slice is
+# the ceiling (~25–50 kpps need 500–800 µs at current per-packet cost). Idle
+# lan2 only needs occasional link polls — give forward3 the rest of CPU 3.
+# Do not cut lan1 (download) or heartbeat/gmac (boot).
 ROUTER_SCHEDULE[RR_UPLOAD_SCHEDULE] = {
     **ROUTER_SCHEDULE[RR_SCHEDULE],
-    "heartbeat": 200, "gmac": 710, "lan1": 500, "forward2": 450,
+    "heartbeat": 200, "gmac": 710, "lan2": 200, "forward3": 750,
 }
 
 # Upload-focused variant of the isolated placement. A single LAN→WAN flow is
@@ -269,6 +271,7 @@ def optimization_options():
         "R5S_ZC_DSB_TRIM": ("0", "1"),
         "R5S_KERNEL_ZC_CACHE": ("0", "1"),
         "R5S_WAN_HEADER_CLEAN": ("0", "1"),
+        "R5S_WAN_BRIDGE": ("0", "1"),
         "R5S_CACHE_TIMING": ("0", "1"),
         "R5S_ZC_POOL_BUFFERS": ("512", "1024"),
         "R5S_ZERO_COPY": ("0", "1"),
@@ -304,7 +307,7 @@ def optimization_options():
 
 def scheduling_profile(stage):
     profile = os.environ.get("R5S_ROUTER_SCHEDULE", "baseline")
-    if profile not in ROUTER_SCHEDULE or (profile != "baseline" and stage != "dual-lan-router"):
+    if profile not in ROUTER_SCHEDULE or (profile != "baseline" and stage not in ("dual-lan-router", "wan-bridge")):
         raise ValueError("Invalid R5S_ROUTER_SCHEDULE for checkpoint")
     return profile
 

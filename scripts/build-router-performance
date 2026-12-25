@@ -105,6 +105,29 @@ profiles["h4-msix"] = profiles["h4-production"] | dict(
     R5S_B51_MSIX="1",
 )
 profiles["h4-msix-debug"] = profiles["h4-debug"] | dict(R5S_B51_MSIX="1")
+# Upload sustain: cut per-packet cache/signal cost + worker CPU on the
+# busy LAN1→WAN path. TX_EXTRA_BATCH=32 keeps download ACK drain (8 hurt it).
+# KernelSignalFastpath is a perf kernel (no verification claim).
+profiles["h4-msix-upload"] = profiles["h4-msix"] | dict(
+    R5S_ROUTER_SCHEDULE="wan-throughput-isolated-rr-upload",
+    R5S_KERNEL_ZC_CACHE="1", R5S_ZC_USER_CACHE="1", R5S_ZC_DSB_TRIM="1",
+    R5S_WAN_HEADER_CLEAN="1", R5S_GMAC_TX_EXTRA_BATCH="32",
+    R5S_KERNEL_SIGNAL_FASTPATH="1",
+)
+profiles["h4-msix-upload-debug"] = profiles["h4-msix-upload"] | dict(
+    R5S_SDK_CONFIG="debug", R5S_FIRMWARE_LOG="1", R5S_TSO_TEST="1",
+)
+# L2 WAN bridge (no NAT) throughput probe. Clients use the WAN subnet.
+profiles["h4-wan-bridge"] = profiles["h4-msix"] | dict(
+    R5S_WAN_BRIDGE="1",
+    R5S_DUAL_LAN_STAGE="wan-bridge",
+    R5S_ROUTER_SCHEDULE="wan-throughput-isolated-rr-upload",
+    R5S_KERNEL_ZC_CACHE="1", R5S_ZC_USER_CACHE="1", R5S_ZC_DSB_TRIM="1",
+    R5S_WAN_HEADER_CLEAN="0",
+    R5S_GMAC_TX_EXTRA_BATCH="32",
+    R5S_KERNEL_SIGNAL_FASTPATH="1",
+    R5S_LAN_B51_UDP="0",
+)
 profiles["h4-armclk-debug"] = profiles["h4-msix-debug"] | dict(
     R5S_ZC_USER_CACHE="1", R5S_ZC_DSB_TRIM="1", R5S_CACHE_TIMING="1", R5S_ARMCLK_MHZ="1104",
 )
