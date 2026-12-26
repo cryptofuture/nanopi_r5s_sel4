@@ -6,7 +6,7 @@ const PRODUCTION = {
   role: 'Production',
   note: 'Quiet firmware, release SDK. The image to run.',
   size: '96 MiB',
-  sha: 'bb418494e369bf9df10c6c0ff963a6d75d67588725704583679f0a8a06358f73'
+  sha: 'd707fc0c251b703037710ae7f16adec6d15184a7c90606c99794555c1ad53199'
 }
 
 const DEBUG = {
@@ -14,7 +14,7 @@ const DEBUG = {
   role: 'Debug',
   note: 'Firmware logging, status endpoint, LED fault codes. The image to diagnose with.',
   size: '96 MiB',
-  sha: '835aef7ee309827f39af4a8693582c2a931eb4efe64e1e1147653940749cf5b2'
+  sha: 'ba003c60849f3f1734e0b4c11a9fa5343d0d2940827c6efb24846a5358ecf23f'
 }
 
 const TOOLS = {
@@ -22,7 +22,7 @@ const TOOLS = {
   role: 'Tools',
   note: 'Image verification and guarded flashing utilities. Needed for the flash steps.',
   size: '168 KiB',
-  sha: '94c051f634726edcb16b4c562f8c47c9ff07b9173d2b165a53ac3a12c1af1f6f'
+  sha: '4928f0a22104dfba9551d9a58dfe825d470e50952817b65053dcee890dccf142'
 }
 
 const Section = ({ id, title, lead, children }) => (

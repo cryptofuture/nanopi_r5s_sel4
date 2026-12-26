@@ -11,14 +11,54 @@ Examples:
   python3 scripts/test-sustained-download --url https://example.com/big.iso
 """
 import argparse
+import http.client
 import json
-import math
+import socket
+import ssl
 import subprocess
 import sys
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+
+_REAL_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_only(host, port, *args, **kwargs):
+    """Force IPv4: urllib/IPv6 to dual-stack hosts stalls on this path."""
+    return [ai for ai in _REAL_GETADDRINFO(host, port, *args, **kwargs)
+            if ai[0] == socket.AF_INET]
+
+
+def open_stream(url: str, timeout: float):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != 'http':
+        request = urllib.request.Request(url, headers={'User-Agent': 'r5s-sustained-download/1'})
+        return urllib.request.urlopen(request, timeout=timeout), None
+    host = parsed.hostname or ''
+    port = parsed.port or 80
+    socket.getaddrinfo = _ipv4_only  # type: ignore[assignment]
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.connect()
+        try:
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        except OSError:
+            pass
+        path = parsed.path or '/'
+        if parsed.query:
+            path += '?' + parsed.query
+        conn.request('GET', path, headers={
+            'User-Agent': 'r5s-sustained-download/1',
+            'Connection': 'close',
+            'Host': host,
+        })
+        response = conn.getresponse()
+        return response, conn
+    finally:
+        socket.getaddrinfo = _REAL_GETADDRINFO
 
 SNAP_API = (
     'https://api.snapcraft.io/api/v1/snaps/details/{name}'
@@ -53,7 +93,7 @@ def sample_download(url: str, interval: float, timeout: float, max_bytes: int | 
     set) the first window below that fraction of peak — so the path can be
     inspected while it is slow.
     """
-    request = urllib.request.Request(url, headers={'User-Agent': 'r5s-sustained-download/1'})
+    request_started = time.perf_counter()
     started = time.perf_counter()
     samples = []
     total = 0
@@ -61,7 +101,8 @@ def sample_download(url: str, interval: float, timeout: float, max_bytes: int | 
     window_bytes = 0
     peak_mbps = 0.0
     collapsed_at = None
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    response, conn = open_stream(url, timeout)
+    try:
         length = response.headers.get('Content-Length')
         expected = int(length) if length and length.isdigit() else None
         while True:
@@ -121,6 +162,9 @@ def sample_download(url: str, interval: float, timeout: float, max_bytes: int | 
                 'Mbps': round(window_bytes * 8 / (now - window_start) / 1e6, 3),
             })
         elapsed = now - started
+    finally:
+        if conn is not None:
+            conn.close()
     return {
         'bytes': total,
         'expected_bytes': expected,
