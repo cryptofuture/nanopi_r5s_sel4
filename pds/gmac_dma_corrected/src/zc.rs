@@ -1685,9 +1685,16 @@ pub fn worker_wan_header(frame: &mut [u8], next_hop: [u8; 6]) -> Option<usize> {
 pub const fn fast_wan_frames(worker: usize) -> usize { 0x66b00000 + worker * 0x4000 }
 pub const fn fast_wan_requests(worker: usize) -> usize { fast_wan_frames(worker) + 0x3100 }
 
+/// How many WAN frames to pull this drain while LAN holds are in use.
+///
+/// Free hold slots cap intake so a full LAN TX queue can park frames, but
+/// **never return 0**: that stops the worker entirely, the WAN pool stops
+/// recycling, and a large download stalls (snap/CDN at ~18%). Extra frames
+/// drop on hold overflow — TCP recovers; a frozen worker does not.
 pub fn download_limit(held: &[Option<Ref>; 8], remaining: u32) -> u32 {
     if held[0].is_none() { return remaining; }
-    remaining.min(held.iter().rev().take_while(|slot| slot.is_none()).count() as u32)
+    let free = held.iter().filter(|slot| slot.is_none()).count() as u32;
+    remaining.min(free.max(1))
 }
 pub const fn fast_lan_frames(port: usize, worker: usize) -> usize {
     0x66c00000 + (port * 4 + worker) * 0x4000
@@ -2535,9 +2542,14 @@ mod tests {
         assert_eq!(download_limit(&held, 8), 2);
         assert_eq!(download_limit(&held, 1), 1);
         held[6..].fill(Some(Ref::new(0, 1)));
-        assert_eq!(download_limit(&held, 8), 0);
+        // Full holds still allow one WAN frame so the worker cannot stall.
+        assert_eq!(download_limit(&held, 8), 1);
         held.fill(None);
         assert_eq!(download_limit(&held, 8), 8);
+        held[0] = Some(Ref::new(0, 1));
+        held[2] = Some(Ref::new(0, 1));
+        held[7] = Some(Ref::new(0, 1));
+        assert_eq!(download_limit(&held, 8), 5);
     }
 
     #[test]

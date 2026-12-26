@@ -416,7 +416,17 @@ impl Driver {
           let _=zc::recycle(zc::META_VA,&r);
           DROPS.fetch_add(1,Ordering::Relaxed);
          }
-        } else {DROPS.fetch_add(1,Ordering::Relaxed);}
+        } else {
+         DROPS.fetch_add(1,Ordering::Relaxed);
+         // Completion we could not claim: free the pool slot so a long
+         // download cannot leak the WAN partition and stall RX.
+         if let Some(id) = pool_id_from_pa(physical) {
+          let (state, generation) = zc::status(zc::META_VA, id);
+          if state == zc::RX_DMA {
+           let _ = zc::recycle(zc::META_VA, &zc::Ref::new(id, generation));
+          }
+         }
+        }
         continue;
        }
        // Private completion (or nothing at the cursor): the copy path, which
@@ -1187,6 +1197,13 @@ fn pool_ref(physical:u64,expected:u32)->Option<zc::Ref> {
   return None;
  }
  Some(zc::Ref::new(id,generation))
+}
+
+fn pool_id_from_pa(physical:u64)->Option<u32> {
+ let offset=physical.checked_sub(zc::POOL_PA)?;
+ if offset%zc::BUFFER as u64!=0 {return None;}
+ let id=(offset/zc::BUFFER as u64) as u32;
+ (id<zc::BUFFERS as u32).then_some(id)
 }
 
 #[cfg(feature="rawio")]

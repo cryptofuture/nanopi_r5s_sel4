@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Measure one large HTTP download and flag mid-transfer rate collapse.
+
+Reproduces the pattern seen on `snap download firefox`: a healthy first
+slice, then a sustained drop (e.g. stuck at 18% at ~230 kB/s). Prints a
+JSON report and a short timeline. Exit 1 if rate after the first quarter
+is under --collapse-ratio of the early rate.
+
+Examples:
+  python3 scripts/test-sustained-download --snap firefox
+  python3 scripts/test-sustained-download --url https://example.com/big.iso
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SNAP_API = (
+    'https://api.snapcraft.io/api/v1/snaps/details/{name}'
+    '?channel={channel}&fields=download_url,anon_download_url,version,download_size'
+)
+
+
+def resolve_snap(name: str, channel: str) -> dict:
+    url = SNAP_API.format(name=name, channel=channel)
+    request = urllib.request.Request(
+        url, headers={'X-Ubuntu-Series': '16', 'Accept': 'application/json'})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.load(response)
+    download = payload.get('anon_download_url') or payload.get('download_url')
+    if not download:
+        raise ValueError(f'no download URL for snap {name!r} channel {channel!r}')
+    return {
+        'name': name,
+        'channel': channel,
+        'version': payload.get('version'),
+        'expected_bytes': payload.get('download_size'),
+        'url': download,
+    }
+
+
+def sample_download(url: str, interval: float, timeout: float, max_bytes: int | None,
+                    collapse_ratio: float | None = None, on_collapse=None,
+                    duration: float | None = None):
+    """Stream `url`, sampling Mbps every `interval` seconds.
+
+    Stops at `max_bytes`, `duration` seconds, EOF, or (if `collapse_ratio` is
+    set) the first window below that fraction of peak — so the path can be
+    inspected while it is slow.
+    """
+    request = urllib.request.Request(url, headers={'User-Agent': 'r5s-sustained-download/1'})
+    started = time.perf_counter()
+    samples = []
+    total = 0
+    window_start = started
+    window_bytes = 0
+    peak_mbps = 0.0
+    collapsed_at = None
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        length = response.headers.get('Content-Length')
+        expected = int(length) if length and length.isdigit() else None
+        while True:
+            try:
+                chunk = response.read(65536)
+            except (TimeoutError, OSError) as error:
+                # A stalled read is the snap-download “stuck at 18%” case.
+                now = time.perf_counter()
+                sample = {
+                    't': round(now - started, 3),
+                    'bytes': total,
+                    'percent': None if not expected else round(100 * total / expected, 2),
+                    'Mbps': 0.0,
+                    'stall': str(error),
+                }
+                samples.append(sample)
+                collapsed_at = sample
+                if on_collapse is not None:
+                    on_collapse(sample, peak_mbps)
+                break
+            if not chunk:
+                break
+            total += len(chunk)
+            window_bytes += len(chunk)
+            now = time.perf_counter()
+            if now - window_start >= interval:
+                mbps = window_bytes * 8 / (now - window_start) / 1e6
+                peak_mbps = max(peak_mbps, mbps)
+                sample = {
+                    't': round(now - started, 3),
+                    'bytes': total,
+                    'percent': None if not expected else round(100 * total / expected, 2),
+                    'Mbps': round(mbps, 3),
+                }
+                samples.append(sample)
+                pct = '' if sample['percent'] is None else f"{sample['percent']:5.1f}%  "
+                print(f"  t={sample['t']:6.2f}s  {pct}{sample['Mbps']:7.2f} Mbps",
+                      file=sys.stderr, flush=True)
+                window_start = now
+                window_bytes = 0
+                if (collapse_ratio is not None and len(samples) >= 3
+                        and peak_mbps > 0 and mbps < collapse_ratio * peak_mbps):
+                    collapsed_at = sample
+                    if on_collapse is not None:
+                        on_collapse(sample, peak_mbps)
+                    break
+            if max_bytes and total >= max_bytes:
+                break
+            if duration is not None and (time.perf_counter() - started) >= duration:
+                break
+        now = time.perf_counter()
+        if window_bytes and now > window_start:
+            samples.append({
+                't': round(now - started, 3),
+                'bytes': total,
+                'percent': None if not expected else round(100 * total / expected, 2),
+                'Mbps': round(window_bytes * 8 / (now - window_start) / 1e6, 3),
+            })
+        elapsed = now - started
+    return {
+        'bytes': total,
+        'expected_bytes': expected,
+        'elapsed_s': round(elapsed, 3),
+        'avg_Mbps': round(total * 8 / elapsed / 1e6, 3) if elapsed else 0.0,
+        'peak_Mbps': round(peak_mbps, 3),
+        'collapsed_at': collapsed_at,
+        'samples': samples,
+    }
+
+
+def read_router_counters(host: str) -> dict:
+    """Best-effort R5S status snapshot via scripts/read-b51-udp (needs debug image)."""
+    script = Path(__file__).resolve().parent / 'read-b51-udp'
+    if not script.is_file():
+        return {'error': f'missing {script}'}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), host, '--queues'],
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {'error': str(error)}
+    payload = {'exit_code': proc.returncode, 'stderr': proc.stderr[-500:]}
+    try:
+        payload['counters'] = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        payload['stdout_tail'] = proc.stdout[-500:]
+    return payload
+
+
+def analyze(samples: list, collapse_ratio: float) -> dict:
+    rates = [s['Mbps'] for s in samples if s['Mbps'] > 0]
+    if len(rates) < 4:
+        return {'ok': False, 'reason': 'not enough samples', 'peak_Mbps': rates[0] if rates else 0.0}
+    peak = max(rates)
+    quarter = max(1, len(rates) // 4)
+    early = sum(rates[:quarter]) / quarter
+    late = sum(rates[-quarter:]) / quarter
+    collapse_index = None
+    for i in range(1, len(rates)):
+        if rates[i] < collapse_ratio * peak and rates[i - 1] >= collapse_ratio * peak:
+            collapse_index = i
+            break
+    ok = late >= collapse_ratio * early and late >= collapse_ratio * peak
+    return {
+        'ok': ok,
+        'peak_Mbps': peak,
+        'early_Mbps': round(early, 3),
+        'late_Mbps': round(late, 3),
+        'late_over_early': round(late / early, 3) if early else None,
+        'collapse_sample': collapse_index,
+        'collapse_t_s': samples[collapse_index]['t'] if collapse_index is not None else None,
+        'collapse_percent': samples[collapse_index]['percent'] if collapse_index is not None else None,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--url', help='HTTP(S) URL of a large file')
+    source.add_argument('--snap', help='Snap name to download from the store (e.g. firefox)')
+    parser.add_argument('--channel', default='latest/stable/ubuntu-26.04',
+                        help='Snap channel when using --snap')
+    parser.add_argument('--interval', type=float, default=1.0, help='Sample window seconds')
+    parser.add_argument('--timeout', type=float, default=60.0, help='Socket timeout seconds')
+    parser.add_argument('--max-bytes', type=int, default=None,
+                        help='Stop after this many bytes (default 32MiB, or unlimited with --duration)')
+    parser.add_argument('--duration', type=float, default=None,
+                        help='Also stop after this many seconds of streaming')
+    parser.add_argument('--collapse-ratio', type=float, default=0.5,
+                        help='Late rate below this fraction of early/peak fails the test')
+    parser.add_argument('--stop-on-collapse', action='store_true',
+                        help='Stop the transfer as soon as rate drops below --collapse-ratio of peak')
+    parser.add_argument('--diagnostics-ip', default=None,
+                        help='R5S LAN IP: snapshot read-b51-udp counters when rate collapses')
+    parser.add_argument('--hang-seconds', type=float, default=0,
+                        help='After a collapse, keep sampling this long before exiting')
+    args = parser.parse_args()
+
+    meta = {}
+    if args.snap:
+        meta = resolve_snap(args.snap, args.channel)
+        url = meta['url']
+    else:
+        url = args.url
+
+    snapshots = []
+
+    def capture_router(sample, peak: float) -> None:
+        entry = {'label': 'collapse', 'sample': sample, 'peak_Mbps': peak}
+        if args.diagnostics_ip:
+            entry['router'] = read_router_counters(args.diagnostics_ip)
+        snapshots.append(entry)
+        print(f"\n*** collapse at t={sample['t']}s "
+              f"{sample.get('percent')}%  {sample['Mbps']} Mbps "
+              f"(peak {peak:.1f}) — hanging to inspect ***", file=sys.stderr, flush=True)
+        if args.diagnostics_ip:
+            print(json.dumps(entry['router'], indent=2), file=sys.stderr)
+
+    stop_ratio = args.collapse_ratio if args.stop_on_collapse else None
+    if args.max_bytes is not None:
+        max_bytes = args.max_bytes or None
+    else:
+        max_bytes = None if args.duration else 32 * 1024 * 1024
+    try:
+        result = sample_download(
+            url, args.interval, args.timeout, max_bytes,
+            collapse_ratio=stop_ratio,
+            on_collapse=capture_router if (stop_ratio or args.diagnostics_ip) else None,
+            duration=args.duration,
+        )
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        print(json.dumps({'ok': False, 'error': str(error), 'url': url}, indent=2))
+        return 2
+
+    if args.hang_seconds > 0 and result.get('collapsed_at'):
+        print(f"  hanging {args.hang_seconds}s after collapse for a second snapshot…",
+              file=sys.stderr)
+        time.sleep(args.hang_seconds)
+        if args.diagnostics_ip:
+            snapshots.append({
+                'label': 'after_hang',
+                'router': read_router_counters(args.diagnostics_ip),
+            })
+
+    analysis = analyze(result['samples'], args.collapse_ratio)
+    if result.get('collapsed_at') is not None:
+        analysis['stopped_at_collapse'] = True
+    report = {
+        'ok': analysis.get('ok', False),
+        'url': url,
+        'source': meta or {'url': url},
+        'collapse_ratio': args.collapse_ratio,
+        'transfer': {k: result[k] for k in ('bytes', 'expected_bytes', 'elapsed_s', 'avg_Mbps', 'peak_Mbps')},
+        'collapsed_at': result.get('collapsed_at'),
+        'analysis': analysis,
+        'router_snapshots': snapshots,
+        'samples': result['samples'],
+    }
+    print(json.dumps(report, indent=2))
+
+    print(f"\n{url}", file=sys.stderr)
+    print(f"  {result['bytes']} bytes in {result['elapsed_s']}s "
+          f"({result['avg_Mbps']} Mbps average)", file=sys.stderr)
+    for sample in result['samples']:
+        pct = '' if sample['percent'] is None else f"  {sample['percent']:5.1f}%"
+        print(f"  t={sample['t']:6.2f}s{pct}  {sample['Mbps']:7.2f} Mbps", file=sys.stderr)
+    if analysis.get('collapse_t_s') is not None:
+        print(f"  collapse after {analysis['collapse_t_s']}s "
+              f"({analysis['collapse_percent']}%): "
+              f"{analysis['early_Mbps']} → {analysis['late_Mbps']} Mbps",
+              file=sys.stderr)
+    return 0 if report['ok'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

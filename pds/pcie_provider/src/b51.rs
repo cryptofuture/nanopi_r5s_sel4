@@ -965,7 +965,10 @@ impl LanService {
                     if kind == 255 {
                         progress(23);
                     }
-                    return Err(169);
+                    // Drop the stalled submission instead of killing the driver.
+                    self.pending = None;
+                    self.tx_slot = (self.tx_slot + 1) % SLOTS;
+                    return Ok(());
                 }
                 return Ok(());
             }
@@ -1509,6 +1512,7 @@ fn serve<I: Registers>(
                 #[cfg(feature = "zc")]
                 for offset in 0..completed as usize {
                     let slot = (oldest_tx + offset) % SLOTS;
+                    submitted_at[slot] = 0;
                     let direct_refs = core::mem::take(&mut direct_tx_slots[slot]);
                     if direct_refs != 0 { retire_direct_tso(direct_refs); }
                     // Verified TX completion returns the shared buffer to the pool.
@@ -1529,10 +1533,16 @@ fn serve<I: Registers>(
                     status(260).fetch_add(1, Relaxed);
                     status(261).fetch_max(completed, Relaxed);
                 }
-                if dma.tx_inflight() != 0 && now - submitted_at[dma.oldest_tx_slot()] >= 1000 {
-                    status(40).fetch_add(1, Relaxed);
-                    status(259).fetch_add(1, Relaxed);
-                    return Err(169);
+                // Soft TX watchdog. Returning Err(169) tears down the whole LAN
+                // driver after one stuck descriptor — a long download then dies
+                // at 0 Mbps. Count, re-arm, and keep serving so TCP can recover.
+                if dma.tx_inflight() != 0 {
+                    let oldest = dma.oldest_tx_slot();
+                    if now.saturating_sub(submitted_at[oldest]) >= 1000 {
+                        status(40).fetch_add(1, Relaxed);
+                        status(259).fetch_add(1, Relaxed);
+                        submitted_at[oldest] = now;
+                    }
                 }
                 if phy & 2 != 0 {
                     #[cfg(feature = "tso-test")]
@@ -1541,6 +1551,9 @@ fn serve<I: Registers>(
                         tso_testgen_run(&mut tso, dma, ring, PARTITION, submitted_at, now)?;
                     }
                     if option_env!("R5S_B51_TX_BATCH").is_some() {
+                        // Flush any leftover deferred doorbells from a prior
+                        // aborted batch before starting a new one.
+                        dma.end_tx_batch().map_err(|_| 171u32)?;
                         dma.begin_tx_batch();
                     }
                     #[cfg(feature = "zc")]
@@ -1771,7 +1784,13 @@ fn serve<I: Registers>(
                             })
                         }) }.map_err(|_| 171u32)?;
                         #[cfg(feature = "zc")]
-                        if sent.is_none() { return Err(171); }
+                        if sent.is_none() {
+                            // Copy queue desync: skip this turn instead of
+                            // Err(171), which kills the LAN driver mid-download.
+                            if direct_refs != 0 { crate::zc::retire_worker_lan_tx(direct_refs); }
+                            if token != 0 { crate::zc::retire_lan_token(crate::zc::META_VA, token); }
+                            continue;
+                        }
                         #[cfg(feature = "zc")]
                         if direct_refs != 0 && matches!(sent, Some(None)) {
                             crate::zc::retire_worker_lan_tx(direct_refs);
